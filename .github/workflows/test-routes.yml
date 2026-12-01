@@ -181,8 +181,17 @@ jobs:
           # moves tokens, which still works; deployed to Monad at
           # 0x2Bb84B08370DdfF11Be329B3b61A9C35131B7b4E. The Hedera wallet's
           # allowance to ITS (not the token manager) funds the lock.
+          # Solana -> Robinhood -> Arc -> Solana is a 3-cycle on the
+          # canonical AXE v3, so each wallet is refilled by the leg before
+          # it. Robinhood's AXE (same address as Arc's, both chains share the
+          # ITS proxy) was remote-deployed from Avalanche and seeded from Arc
+          # on 2026-12-01; it is recorded in axe-tokens/mainnet.json. Like
+          # testnet, Robinhood's finalized head lags ~19 min, so its source
+          # route gets the same longer verification window and job timeout.
           MATRIX_MAINNET_ITS='{"include":[
             {"name":"Arc -> Solana","src":"Arc","dst":"Solana","notes":"evm->sol ITS (Arc source)"},
+            {"name":"Solana -> Robinhood","src":"Solana","dst":"Robinhood","notes":"sol->evm ITS"},
+            {"name":"Robinhood -> Arc","src":"Robinhood","dst":"Arc","notes":"evm->evm ITS","inactivity_secs":"2400","timeout_minutes":50},
             {"name":"XRPL -> XRPL EVM","src":"XRPL","dst":"XRPL EVM","notes":"xrpl->evm ITS (canonical XRP wrapping)"},
             {"name":"XRPL EVM -> XRPL","src":"XRPL EVM","dst":"XRPL","notes":"evm->xrpl ITS (XRP unwrap)"},
             {"name":"Hyperliquid -> Stellar","src":"Hyperliquid","dst":"Stellar","notes":"evm->stellar ITS"},
@@ -231,6 +240,7 @@ jobs:
       HYPERLIQUID_TESTNET_RPC:     ${{ secrets.HYPERLIQUID_TESTNET_RPC }}
       MONAD_MAINNET_RPC:           ${{ secrets.MONAD_MAINNET_RPC }}
       MONAD_TESTNET_RPC:           ${{ secrets.MONAD_TESTNET_RPC }}
+      ROBINHOOD_MAINNET_RPC:       ${{ secrets.ROBINHOOD_MAINNET_RPC }}
       ROBINHOOD_TESTNET_RPC:       ${{ secrets.ROBINHOOD_TESTNET_RPC }}
       SOLANA_MAINNET_RPC:          ${{ secrets.SOLANA_MAINNET_RPC }}
       SOLANA_TESTNET_RPC:          ${{ secrets.SOLANA_TESTNET_RPC }}
@@ -358,6 +368,7 @@ jobs:
       OPTIMISM_TESTNET_RPC:        ${{ secrets.OPTIMISM_TESTNET_RPC }}
       OPTIMISM_STAGENET_RPC:       ${{ secrets.OPTIMISM_STAGENET_RPC }}
       POLYGON_TESTNET_RPC:         ${{ secrets.POLYGON_TESTNET_RPC }}
+      ROBINHOOD_MAINNET_RPC:       ${{ secrets.ROBINHOOD_MAINNET_RPC }}
       ROBINHOOD_TESTNET_RPC:       ${{ secrets.ROBINHOOD_TESTNET_RPC }}
       SOLANA_MAINNET_RPC:          ${{ secrets.SOLANA_MAINNET_RPC }}
       SOLANA_TESTNET_RPC:          ${{ secrets.SOLANA_TESTNET_RPC }}
