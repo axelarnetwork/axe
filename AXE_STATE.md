@@ -46,10 +46,10 @@ The 27 wired chains (`CHAIN_MAP`): Arbitrum, Arc, Avalanche, Base, Binance,
 Celo, Core Avalanche, Core Ethereum, Core Optimism, Ethereum, Filecoin, Hedera,
 Hyperliquid, Immutable, Kava, Linea, Mantle, Monad, Optimism, Polygon, Robinhood,
 Scroll, Solana, Stellar, Sui, XRPL, XRPL EVM. Celo exists only on stagenet and the
-Core chains only on devnet-amplifier; Arc (`arc-8`) and Robinhood (`robinhood`)
-are testnet-only amplifier EVM chains (Arc also on devnet-amplifier as `arc-2`)
-— see [`docs/routes.md`](docs/routes.md) for the per-network roster. Purged (gone
-from the repo): Fantom, Centrifuge.
+Core chains only on devnet-amplifier; Arc (`arc`, testnet `arc-8`,
+devnet-amplifier `arc-2`) and Robinhood (`robinhood`) are amplifier EVM chains
+on mainnet and testnet. See [`docs/routes.md`](docs/routes.md) for the
+per-network roster. Purged (gone from the repo): Fantom, Centrifuge.
 
 Chain-type level, what the dispatcher runs (✅) vs. bails on (see §6 for why):
 

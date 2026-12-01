@@ -81,7 +81,7 @@ CHAIN_MAP=$(cat <<'EOF'
   "Hyperliquid": {"mainnet": "hyperliquid","testnet": "hyperliquid",      "stagenet": "hyperliquid"},
   "Monad":       {"mainnet": "monad",      "testnet": "monad-3",          "stagenet": "monad"},
   "Optimism":    {"mainnet": "optimism",   "testnet": "optimism-sepolia", "stagenet": "optimism-sepolia"},
-  "Robinhood":   {"testnet": "robinhood"},
+  "Robinhood":   {"mainnet": "robinhood", "testnet": "robinhood"},
   "Solana":      {"mainnet": "solana",     "testnet": "solana",           "stagenet": "solana-stagenet-3", "devnet-amplifier": "solana-18"},
   "Stellar":     {"mainnet": "stellar",    "testnet": "stellar-2026-q1-2"},
   "Sui":         {"mainnet": "sui",        "testnet": "sui",              "stagenet": "sui", "devnet-amplifier": "sui-2"},
@@ -193,7 +193,9 @@ EOF
 )
         ;;
     mainnet/its)
-        # Arc sends to Solana, where it is already trusted.
+        # Solana -> Robinhood -> Arc -> Solana is a 3-cycle on the canonical
+        # AXE v3, so each of the three wallets is refilled by the leg before
+        # it. All six trust directions between the three chains are set.
         # Mainnet ITS fleet — mirrors MATRIX_MAINNET_ITS in
         # .github/workflows/test-amplifier-routes.yml. Four pairs picked so
         # each of the 8 chains is exercised as both source and destination
@@ -205,6 +207,8 @@ EOF
         FLEET=$(cat <<'EOF'
 [
   {"name":"Arc -> Solana","src":"Arc","dst":"Solana"},
+  {"name":"Solana -> Robinhood","src":"Solana","dst":"Robinhood"},
+  {"name":"Robinhood -> Arc","src":"Robinhood","dst":"Arc"},
   {"name":"XRPL -> XRPL EVM","src":"XRPL","dst":"XRPL EVM"},
   {"name":"XRPL EVM -> XRPL","src":"XRPL EVM","dst":"XRPL"},
   {"name":"Hyperliquid -> Stellar","src":"Hyperliquid","dst":"Stellar"},

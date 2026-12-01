@@ -84,12 +84,14 @@ enum Asset {
 /// `TxBadSeq` sequence race. Whole AXE tokens.
 const AXE_MIN_WHOLE_TOKENS: f64 = 100.0;
 
-/// Native-gas floors for Arc sources and testnet Robinhood. Estimated
-/// 2026-09-30 per run: Arc pays ~0.03 USDC (Axelarscan ITS fee x1.5 plus
-/// source gas), Robinhood ~0.00005 ETH. Arc's floor is about three months of
-/// runs. Robinhood's also covers the 0.04 ETH a derived key is topped up to.
+/// Native-gas floors for Arc and Robinhood sources. Estimated 2026-09-30 per
+/// run: Arc pays ~0.03 USDC (Axelarscan ITS fee x1.5 plus source gas),
+/// Robinhood ~0.00005 ETH. Arc's floor is about three months of runs. The
+/// testnet Robinhood floor also covers the 0.04 ETH a derived key is topped up
+/// to. The mainnet one is about seven weeks of single-tx runs.
 const ARC_MIN_USDC: f64 = 5.0;
-const ROBINHOOD_MIN_ETH: f64 = 0.05;
+const ROBINHOOD_TESTNET_MIN_ETH: f64 = 0.05;
+const ROBINHOOD_MAINNET_MIN_ETH: f64 = 0.005;
 
 #[derive(Clone, Debug)]
 struct BalanceRow {
@@ -268,33 +270,41 @@ fn production_chain_targets(network: Network) -> Vec<ChainTarget> {
             threshold_units: 0.5,
         },
     ];
-    if network == Network::Testnet {
-        targets.extend(testnet_only_chain_targets());
-    } else {
-        targets.push(ChainTarget {
-            chain_key: "arc".to_string(),
-            kind: ChainKind::Evm,
-            threshold_units: ARC_MIN_USDC,
-        });
-    }
+    targets.extend(arc_and_robinhood_targets(network));
     targets
 }
 
-/// Testnet-only amplifier EVM chains in the cron fleet (Arc <-> Robinhood).
-fn testnet_only_chain_targets() -> Vec<ChainTarget> {
+/// Arc and Robinhood native-gas targets: both are cron ITS sources on mainnet
+/// and testnet, with a per-network Arc chain key and Robinhood floor.
+fn arc_and_robinhood_targets(network: Network) -> Vec<ChainTarget> {
+    let robinhood_min_eth = match network {
+        Network::Testnet => ROBINHOOD_TESTNET_MIN_ETH,
+        Network::Mainnet | Network::Stagenet | Network::DevnetAmplifier => {
+            ROBINHOOD_MAINNET_MIN_ETH
+        }
+    };
     vec![
         ChainTarget {
             // Arc's native gas token is USDC (18 decimals on the EVM side).
-            chain_key: "arc-8".to_string(),
+            chain_key: arc_chain_key(network).to_string(),
             kind: ChainKind::Evm,
             threshold_units: ARC_MIN_USDC,
         },
         ChainTarget {
             chain_key: "robinhood".to_string(),
             kind: ChainKind::Evm,
-            threshold_units: ROBINHOOD_MIN_ETH,
+            threshold_units: robinhood_min_eth,
         },
     ]
+}
+
+/// Arc chain id per network: `arc-8` on testnet, `arc` on mainnet. Only
+/// mainnet and testnet reach this. The other arms exist for totality.
+fn arc_chain_key(network: Network) -> &'static str {
+    match network {
+        Network::Testnet => "arc-8",
+        Network::Mainnet | Network::Stagenet | Network::DevnetAmplifier => "arc",
+    }
 }
 
 /// The Monad amplifier chain id differs by network: `monad` on mainnet and
@@ -341,15 +351,12 @@ fn axe_targets(network: Network) -> Vec<ChainTarget> {
                 // fleet (Avalanche→Monad, Avalanche→Ethereum) — it holds the
                 // canonical AXE seeded from xrpl-evm. Same key on both.
                 axe("avalanche", ChainKind::Evm),
+                axe(arc_chain_key(network), ChainKind::Evm),
+                axe("robinhood", ChainKind::Evm),
             ];
-            if network == Network::Testnet {
-                targets.push(axe("arc-8", ChainKind::Evm));
-                targets.push(axe("robinhood", ChainKind::Evm));
-            }
             // Stellar is a mainnet ITS AXE source (Stellar ↔ Hyperliquid); it
             // was removed from the testnet ITS cron, so only check on mainnet.
             if network == Network::Mainnet {
-                targets.push(axe("arc", ChainKind::Evm));
                 targets.push(axe(stellar_chain_key(network), ChainKind::Stellar));
             }
             targets
@@ -1019,13 +1026,25 @@ mod tests {
         assert_eq!(testnet.iter().filter(|k| *k == "robinhood").count(), 2);
         let mainnet = keys(Network::Mainnet);
         assert_eq!(mainnet.iter().filter(|k| *k == "arc").count(), 2);
-        assert!(!mainnet.iter().any(|k| k == "arc-8" || k == "robinhood"));
-        let arc = chain_targets(Network::Mainnet)
-            .into_iter()
-            .find(|t| t.chain_key == "arc")
-            .unwrap();
+        assert_eq!(mainnet.iter().filter(|k| *k == "robinhood").count(), 2);
+        assert!(!mainnet.iter().any(|k| k == "arc-8"));
+        let native = |network, key: &str| {
+            chain_targets(network)
+                .into_iter()
+                .find(|t| t.chain_key == key)
+                .unwrap()
+        };
+        let arc = native(Network::Mainnet, "arc");
         assert_eq!(arc.kind, ChainKind::Evm);
         assert_eq!(arc.threshold_units, ARC_MIN_USDC);
+        assert_eq!(
+            native(Network::Mainnet, "robinhood").threshold_units,
+            ROBINHOOD_MAINNET_MIN_ETH
+        );
+        assert_eq!(
+            native(Network::Testnet, "robinhood").threshold_units,
+            ROBINHOOD_TESTNET_MIN_ETH
+        );
     }
 
     #[test]

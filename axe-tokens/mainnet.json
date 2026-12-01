@@ -270,6 +270,15 @@
           "decimals": 18
         }
       }
+    },
+    "robinhood": {
+      "contracts": {
+        "AXE": {
+          "tokenId": "0xb2d19ee93c217a03305d7286ca896a7132c2e23a36cae0b63539e308b7987810",
+          "address": "0xF96F8A003e40D4537c25dC7f668E35aC24bF07f8",
+          "decimals": 18
+        }
+      }
     }
   }
 }

@@ -22,7 +22,7 @@ The `✓` columns mark the networks each chain is configured for.
 | Chain | Type | mainnet | testnet | stagenet | devnet-amplifier |
 |---|---|:---:|:---:|:---:|:---:|
 | Arbitrum    | EVM     | ✓ | ✓ | ✓ |   |
-| Arc         | EVM     |   | ✓ |   | ✓ |
+| Arc         | EVM     | ✓ | ✓ |   | ✓ |
 | Avalanche   | EVM     | ✓ | ✓ | ✓ | ✓ |
 | Base        | EVM     | ✓ | ✓ | ✓ |   |
 | Binance     | EVM     | ✓ | ✓ |   |   |
@@ -41,7 +41,7 @@ The `✓` columns mark the networks each chain is configured for.
 | Monad       | EVM     | ✓ | ✓ |   |   |
 | Optimism    | EVM     | ✓ | ✓ | ✓ | ✓ |
 | Polygon     | EVM     | ✓ | ✓ | ✓ |   |
-| Robinhood   | EVM     |   | ✓ |   |   |
+| Robinhood   | EVM     | ✓ | ✓ |   |   |
 | Scroll      | EVM     | ✓ |   |   |   |
 | XRPL EVM    | EVM     | ✓ | ✓ | ✓ | ✓ |
 | Solana      | Solana  | ✓ | ✓ | ✓ | ✓ |
