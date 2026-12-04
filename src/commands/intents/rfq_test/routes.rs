@@ -1,8 +1,9 @@
 use alloy::primitives::{Address, U256, address};
 use eyre::{Result, eyre};
 use solana_sdk::pubkey::Pubkey;
+use xrpl_types::AccountId;
 
-use super::types::{Recipient, RfqRoute, RfqSource};
+use super::types::{Recipient, RfqRoute, RfqSource, Sender};
 use crate::commands::intents::types::{BackendType, OrderType, QuoteRequest};
 use crate::types::Network;
 
@@ -14,6 +15,14 @@ const NATIVE_WRAP_DEFAULT_AMOUNT: u64 = 110_000_000_000_000;
 const SOLANA_DEFAULT_AMOUNT: u64 = 120_000_000_000_000;
 /// 1 USDC: gateway USDC has 6 decimals on both networks.
 const GATEWAY_DEFAULT_AMOUNT: u64 = 1_000_000;
+/// 1 XRP, in drops.
+const XRPL_DEFAULT_AMOUNT: u64 = 1_000_000;
+/// 0.5 XRP, in drops. Observed relayer fees are about 0.013 XRP on testnet
+/// and 0.05 XRP on mainnet.
+const XRPL_MAX_FEE: u64 = 500_000;
+const XRP: &str = "XRP";
+/// XRP on XRPL EVM, where it is the native token.
+const XRPL_EVM_XRP: &str = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE";
 
 /// One value per EVM source chain.
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +71,14 @@ struct NetworkTokens {
     axelar_app: BySource<Address>,
     /// The most native gas, in wei, a quote may charge as transaction value.
     max_fee: BySource<u128>,
+    xrpl: XrplBridge,
+}
+
+/// The XRP Ledger and the XRPL EVM chain its XRP bridges to.
+struct XrplBridge {
+    xrpl: Chain,
+    xrpl_evm: Chain,
+    door: XrplDoor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +138,20 @@ const TESTNET: NetworkTokens = NetworkTokens {
         avalanche: 250_000_000_000_000_000,
         ethereum: 10_000_000_000_000_000,
     },
+    xrpl: XrplBridge {
+        xrpl: Chain {
+            caip2: "xrpl:1",
+            label: "XRP Ledger Testnet",
+        },
+        xrpl_evm: Chain {
+            caip2: "eip155:1449000",
+            label: "XRPL EVM Testnet",
+        },
+        door: XrplDoor {
+            account: "rNrjh1KGZk2jBR3wPfAQnoidtFFYQKbQn2",
+            destination_chain: "xrpl-evm",
+        },
+    },
 };
 
 const MAINNET: NetworkTokens = NetworkTokens {
@@ -150,6 +181,20 @@ const MAINNET: NetworkTokens = NetworkTokens {
     max_fee: BySource {
         avalanche: 1_000_000_000_000_000_000,
         ethereum: 10_000_000_000_000_000,
+    },
+    xrpl: XrplBridge {
+        xrpl: Chain {
+            caip2: "xrpl:0",
+            label: "XRP Ledger",
+        },
+        xrpl_evm: Chain {
+            caip2: "eip155:1440000",
+            label: "XRPL EVM",
+        },
+        door: XrplDoor {
+            account: "rfmS3zqrQrka8wVyhXifEeyTwe8AMz2Yhw",
+            destination_chain: "xrpl-evm",
+        },
     },
 };
 
@@ -187,6 +232,23 @@ pub struct RouteAsset {
     pub token: &'static str,
 }
 
+/// The XRPL bridge's door account, which every payment into Axelar pays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XrplDoor {
+    pub account: &'static str,
+    /// The Axelar id of the chain the payment's memos send it to.
+    pub destination_chain: &'static str,
+}
+
+/// What the quoted actions hand the input to on the source chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Intake {
+    /// The AxelarApp every quoted transaction calls and every approval names.
+    AxelarApp(Address),
+    /// The door account a single quoted XRPL payment pays.
+    XrplDoor(XrplDoor),
+}
+
 /// A route resolved against one network's chains and tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoutePlan {
@@ -199,7 +261,9 @@ pub struct RoutePlan {
     /// Backends whose quotes the route accepts.
     pub backends: &'static [BackendType],
     pub default_amount: u64,
-    pub axelar_app: Address,
+    pub intake: Intake,
+    /// The most native gas, in the source chain's base units, a quote may
+    /// charge as transaction value or take out of an XRPL payment.
     pub max_fee: U256,
 }
 
@@ -226,7 +290,7 @@ impl RoutePlan {
             wrap_shortfall,
             backends,
             default_amount,
-            axelar_app: tokens.axelar_app.on(source),
+            intake: Intake::AxelarApp(tokens.axelar_app.on(source)),
             max_fee: U256::from(tokens.max_fee.on(source)),
         };
         Ok(match route {
@@ -281,6 +345,22 @@ impl RoutePlan {
                     SOLANA_DEFAULT_AMOUNT,
                 )
             }
+            RfqRoute::Xrpl => Self {
+                route,
+                from: RouteAsset {
+                    chain: tokens.xrpl.xrpl,
+                    token: XRP,
+                },
+                to: RouteAsset {
+                    chain: tokens.xrpl.xrpl_evm,
+                    token: XRPL_EVM_XRP,
+                },
+                wrap_shortfall: false,
+                backends: &[BackendType::Its],
+                default_amount: XRPL_DEFAULT_AMOUNT,
+                intake: Intake::XrplDoor(tokens.xrpl.door),
+                max_fee: U256::from(XRPL_MAX_FEE),
+            },
         })
     }
 
@@ -297,8 +377,20 @@ impl RoutePlan {
         self.route == RfqRoute::Solana
     }
 
+    /// The XRPL account on the xrpl route, else the EVM wallet.
+    pub fn sender(&self, evm: Address, xrpl: Option<AccountId>) -> Result<Sender> {
+        match self.intake {
+            Intake::AxelarApp(_) => Ok(Sender::Evm(evm)),
+            Intake::XrplDoor(_) => xrpl.map(Sender::Xrpl).ok_or_else(|| {
+                eyre!(
+                    "the xrpl route needs an XRPL key (XRPL_PRIVATE_KEY or --xrpl-private-key), or --xrpl-sender for a dry run"
+                )
+            }),
+        }
+    }
+
     /// `--solana-recipient` on the solana route, else `--recipient` or the
-    /// sender.
+    /// EVM wallet.
     pub fn recipient(
         &self,
         evm: Option<Address>,
@@ -316,7 +408,7 @@ impl RoutePlan {
     pub fn quote_request(
         &self,
         amount: U256,
-        sender: Address,
+        sender: Sender,
         recipient: Recipient,
     ) -> QuoteRequest {
         QuoteRequest {
@@ -353,8 +445,8 @@ mod tests {
         assert!(fuji.wrap_shortfall && !fuji.spends_native());
         assert_eq!(fuji.backends, &[BackendType::Its]);
         assert_eq!(
-            fuji.axelar_app,
-            address!("0xe4f05a0D5541C03d07f5175147E92D796Cae8db6")
+            fuji.intake,
+            Intake::AxelarApp(address!("0xe4f05a0D5541C03d07f5175147E92D796Cae8db6"))
         );
         assert_eq!(fuji.max_fee, U256::from(250_000_000_000_000_000u128));
 
@@ -460,8 +552,8 @@ mod tests {
         assert_eq!(route.to.token, route.from.token);
         assert!(!route.wrap_shortfall);
         assert_eq!(
-            route.axelar_app,
-            address!("0x77Accd23cC3Ccc5E36a543CEdcD03764BF6AD401")
+            route.intake,
+            Intake::AxelarApp(address!("0x77Accd23cC3Ccc5E36a543CEdcD03764BF6AD401"))
         );
 
         for network in [Network::DevnetAmplifier, Network::Stagenet] {
@@ -514,9 +606,12 @@ mod tests {
                 .unwrap(),
         );
 
-        let request =
-            serde_json::to_value(route.quote_request(route.amount(None), sender, recipient))
-                .unwrap();
+        let request = serde_json::to_value(route.quote_request(
+            route.amount(None),
+            Sender::Evm(sender),
+            recipient,
+        ))
+        .unwrap();
 
         assert_eq!(
             request,
@@ -529,6 +624,91 @@ mod tests {
                 "orderType": "EXACT_INPUT",
                 "sender": "0x000000000000000000000000000000000000dEaD",
                 "recipient": "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"
+            })
+        );
+    }
+
+    const XRPL_SENDER: &str = "rBvQuuMB6DRd13LMaAyVEWY7eBk71BjC7U";
+
+    #[test]
+    fn xrpl_sends_xrp_from_the_xrp_ledger_to_xrpl_evm_whatever_the_source() {
+        let route = plan(RfqRoute::Xrpl, RfqSource::Avalanche);
+        assert_eq!(route, plan(RfqRoute::Xrpl, RfqSource::Ethereum));
+        assert_eq!(route.from.chain.caip2, "xrpl:1");
+        assert_eq!(route.from.token, "XRP");
+        assert_eq!(route.to.chain.caip2, "eip155:1449000");
+        assert_eq!(route.to.token, "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE");
+        assert_eq!(
+            route.intake,
+            Intake::XrplDoor(XrplDoor {
+                account: "rNrjh1KGZk2jBR3wPfAQnoidtFFYQKbQn2",
+                destination_chain: "xrpl-evm",
+            })
+        );
+        assert_eq!(route.backends, &[BackendType::Its]);
+        assert!(!route.wrap_shortfall && !route.spends_native() && !route.delivers_to_solana());
+        assert_eq!(route.amount(None), U256::from(1_000_000u64));
+        assert_eq!(route.max_fee, U256::from(500_000u64));
+
+        let mainnet =
+            RoutePlan::resolve(Network::Mainnet, RfqRoute::Xrpl, RfqSource::Avalanche).unwrap();
+        assert_eq!(mainnet.from.chain.caip2, "xrpl:0");
+        assert_eq!(mainnet.to.chain.caip2, "eip155:1440000");
+        assert_eq!(
+            mainnet.intake,
+            Intake::XrplDoor(XrplDoor {
+                account: "rfmS3zqrQrka8wVyhXifEeyTwe8AMz2Yhw",
+                destination_chain: "xrpl-evm",
+            })
+        );
+    }
+
+    #[test]
+    fn only_the_xrpl_route_sends_from_the_xrpl_account() {
+        let evm = Address::from([9u8; 20]);
+        let xrpl = AccountId::from_address(XRPL_SENDER).unwrap();
+
+        let route = plan(RfqRoute::Xrpl, RfqSource::Avalanche);
+        assert_eq!(route.sender(evm, Some(xrpl)).unwrap(), Sender::Xrpl(xrpl));
+        assert!(
+            route
+                .sender(evm, None)
+                .unwrap_err()
+                .to_string()
+                .contains("XRPL_PRIVATE_KEY")
+        );
+        assert_eq!(
+            plan(RfqRoute::Its, RfqSource::Avalanche)
+                .sender(evm, Some(xrpl))
+                .unwrap(),
+            Sender::Evm(evm)
+        );
+    }
+
+    #[test]
+    fn the_xrpl_quote_request_names_the_xrpl_sender_and_an_evm_recipient() {
+        let route = plan(RfqRoute::Xrpl, RfqSource::Avalanche);
+        let wallet: Address = "0x0dc4d6b34a2d54c48c6dccd203e3de3f1f1ddb25"
+            .parse()
+            .unwrap();
+        let sender = Sender::Xrpl(AccountId::from_address(XRPL_SENDER).unwrap());
+        let recipient = route.recipient(None, None, wallet).unwrap();
+
+        let request =
+            serde_json::to_value(route.quote_request(route.amount(None), sender, recipient))
+                .unwrap();
+
+        assert_eq!(
+            request,
+            serde_json::json!({
+                "fromChain": "xrpl:1",
+                "fromToken": "XRP",
+                "toChain": "eip155:1449000",
+                "toToken": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
+                "amount": "1000000",
+                "orderType": "EXACT_INPUT",
+                "sender": XRPL_SENDER,
+                "recipient": "0x0dc4D6b34A2D54c48c6dccD203e3DE3f1f1DdB25"
             })
         );
     }

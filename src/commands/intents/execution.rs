@@ -578,7 +578,9 @@ pub(super) fn action_request(
 fn action_payload(action: &Action) -> Result<&EvmTransactionPayload> {
     match &action.payload {
         ActionPayload::EvmTransaction(payload) => Ok(payload),
-        ActionPayload::SolanaInstructions(_) | ActionPayload::DepositAddress(_) => {
+        ActionPayload::SolanaInstructions(_)
+        | ActionPayload::DepositAddress(_)
+        | ActionPayload::XrplPayment(_) => {
             Err(eyre!("action '{}' is not an EVM transaction", action.id))
         }
     }

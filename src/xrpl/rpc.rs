@@ -134,8 +134,17 @@ impl XrplClient {
     ) -> Result<String> {
         let amount = Amount::drops(amount_drops)
             .map_err(|e| eyre!("invalid Amount::drops({amount_drops}): {e}"))?;
-        let mut tx = PaymentTransaction::new(wallet.account_id, amount, *destination);
+        let tx = PaymentTransaction::new(wallet.account_id, amount, *destination);
+        self.submit_payment(wallet, tx).await
+    }
 
+    /// Autofill `tx`'s Sequence, Fee and LastLedgerSequence, sign it with
+    /// `wallet` and submit it. Returns its hash once the ledger accepts it.
+    pub async fn submit_payment(
+        &self,
+        wallet: &XrplWallet,
+        mut tx: PaymentTransaction,
+    ) -> Result<String> {
         // `prepare_transaction` autofills Sequence/Fee/LastLedgerSequence via
         // read-only RPCs, so it's safe to retry: run each attempt on a clone
         // and commit the prepared copy only on success.

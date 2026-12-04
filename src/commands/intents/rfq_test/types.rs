@@ -7,8 +7,10 @@ use alloy::signers::local::PrivateKeySigner;
 use clap::ValueEnum;
 use serde::Serialize;
 use solana_sdk::pubkey::Pubkey;
+use xrpl_types::AccountId;
 
 use crate::types::Network;
+use crate::xrpl::XrplWallet;
 
 /// An rfq-api route the end-to-end check exercises.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize)]
@@ -25,6 +27,9 @@ pub enum RfqRoute {
     /// The source chain's wrapped native token over ITS to Solana (testnet
     /// only)
     Solana,
+    /// XRP from the XRP Ledger to XRPL EVM, ignoring --source. Quoted only
+    /// where rfq-api enables XRPL sources
+    Xrpl,
 }
 
 impl Display for RfqRoute {
@@ -72,6 +77,38 @@ impl Wallet {
     }
 }
 
+/// The XRPL account the xrpl route sends from.
+pub enum XrplAccount {
+    Signer(XrplWallet),
+    /// Quote for this account and send nothing.
+    DryRun(AccountId),
+}
+
+impl XrplAccount {
+    pub const fn account_id(&self) -> AccountId {
+        match self {
+            Self::Signer(wallet) => wallet.account_id,
+            Self::DryRun(account) => *account,
+        }
+    }
+}
+
+/// Who sends on the source chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sender {
+    Evm(Address),
+    Xrpl(AccountId),
+}
+
+impl Display for Sender {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Evm(address) => address.fmt(formatter),
+            Self::Xrpl(account) => formatter.write_str(&account.to_address()),
+        }
+    }
+}
+
 /// Where the destination chain delivers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recipient {
@@ -106,6 +143,9 @@ pub struct RfqTestArgs {
     /// network.
     pub config: Option<PathBuf>,
     pub wallet: Wallet,
+    /// The xrpl route's account, or `None` when neither an XRPL key nor an
+    /// address was given.
+    pub xrpl: Option<XrplAccount>,
     pub json: bool,
 }
 

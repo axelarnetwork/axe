@@ -6,7 +6,7 @@ use eyre::{Result, eyre};
 use serde::Serialize;
 use serde_json::json;
 
-use super::routes::RoutePlan;
+use super::routes::{Intake, RoutePlan};
 use super::types::{RfqRoute, RfqSource};
 use crate::commands::intents::read::render_status;
 use crate::commands::intents::types::{Action, BackendType, Quote, QuoteRequest, StatusResponse};
@@ -56,6 +56,9 @@ impl Output {
             &format!("{} {}", plan.from.chain.label, plan.from.token),
         );
         self.kv("to", &format!("{} {}", plan.to.chain.label, plan.to.token));
+        if let Intake::XrplDoor(_) = plan.intake {
+            self.kv("sender", &request.sender);
+        }
         self.kv("amount", &request.amount);
         self.kv("recipient", &request.recipient);
     }

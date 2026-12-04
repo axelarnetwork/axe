@@ -42,7 +42,10 @@ pub use benchmark::{
 };
 pub use inventory::{InventoryArgs, inventory, inventory_report};
 pub use read::{ApiArgs, CatalogArgs, StatusArgs, catalog, catalog_data, status, status_data};
-pub use rfq_test::{RfqRoute, RfqSource, RfqTestArgs, Wallet as RfqWallet, run as rfq_test};
+pub use rfq_test::{
+    RfqRoute, RfqSource, RfqTestArgs, Wallet as RfqWallet, XrplAccount as RfqXrplAccount,
+    run as rfq_test,
+};
 pub use stress::{StressArgs, run as stress};
 pub use traffic::{TrafficArgs, run as traffic};
 

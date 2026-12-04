@@ -413,6 +413,7 @@ fn render_actions(quote: &Quote) {
             ActionPayload::EvmTransaction(payload) => payload.to.as_str(),
             ActionPayload::DepositAddress(payload) => payload.address.as_str(),
             ActionPayload::SolanaInstructions(_) => "Solana instructions",
+            ActionPayload::XrplPayment(payload) => payload.transaction.destination.as_str(),
         };
         println!("  {:<12} {:<18} {}", action.kind, action.chain, target);
     }

@@ -328,12 +328,15 @@ async fn run_rfq_test(
         config,
         private_key,
         sender,
+        xrpl_private_key,
+        xrpl_sender,
         dry_run,
         json,
     } = command
     else {
         unreachable!("run_rfq_test called with another test command")
     };
+    let xrpl = rfq_xrpl_account(&routes, dry_run, xrpl_sender, xrpl_private_key)?;
     commands::intents::rfq_test(commands::intents::RfqTestArgs {
         network: cli::resolve_network(global_network, config.as_deref())?,
         routes,
@@ -345,9 +348,35 @@ async fn run_rfq_test(
         rfq_url: api.rfq_url,
         config,
         wallet: rfq_wallet(dry_run, sender, private_key)?,
+        xrpl,
         json,
     })
     .await
+}
+
+/// The xrpl route's account: `--xrpl-sender` for a dry run, else the XRPL
+/// key's. `None` when the xrpl route doesn't run or neither is given.
+fn rfq_xrpl_account(
+    routes: &[commands::intents::RfqRoute],
+    dry_run: bool,
+    sender: Option<xrpl_types::AccountId>,
+    private_key: Option<String>,
+) -> Result<Option<commands::intents::RfqXrplAccount>> {
+    if !routes.contains(&commands::intents::RfqRoute::Xrpl) {
+        return Ok(None);
+    }
+    if let Some(sender) = sender {
+        return Ok(Some(commands::intents::RfqXrplAccount::DryRun(sender)));
+    }
+    let Some(private_key) = private_key else {
+        return Ok(None);
+    };
+    let wallet = xrpl::XrplWallet::from_secret_str(&private_key)?;
+    Ok(Some(if dry_run {
+        commands::intents::RfqXrplAccount::DryRun(wallet.account_id)
+    } else {
+        commands::intents::RfqXrplAccount::Signer(wallet)
+    }))
 }
 
 /// The signing key, or for a dry run the address quotes are requested for.
