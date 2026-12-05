@@ -17,6 +17,7 @@ use super::super::{
 use super::super::{evm_sender, sol_sender, stellar_sender, verify};
 use crate::config::ChainContract;
 use crate::config::ChainsConfig;
+use crate::http;
 use crate::stellar::StellarClient;
 use crate::ui;
 
@@ -46,7 +47,8 @@ pub(in crate::commands::load_test) async fn run_evm_to_sui(
             eyre::eyre!("EVM private key required. Set EVM_PRIVATE_KEY or use --private-key")
         })?
         .parse::<PrivateKeySigner>()?;
-    let read_provider = ProviderBuilder::new().connect_http(evm_rpc_url.parse()?);
+    let read_provider =
+        ProviderBuilder::new().connect_reqwest(http::client().clone(), evm_rpc_url.parse()?);
     check_evm_balance(&read_provider, signer.address()).await?;
 
     // Destination = Sui's Example.objects.GmpChannelId. The EVM

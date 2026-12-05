@@ -37,6 +37,7 @@ use crate::evm::{
     ERC20, InterchainTokenService, SenderReceiver, is_pending_state_error, parse_expected_nonce,
     read_artifact_bytecode,
 };
+use crate::http;
 use crate::retry::{FALLBACK_ATTEMPTS, backoff_for_attempt, retry_all, retry_async};
 use crate::stellar::StellarWallet;
 use crate::sui::{SuiWallet, read_sui_chain_config};
@@ -50,10 +51,11 @@ pub(crate) async fn ensure_sender_receiver_on_evm_chain(
     gas_service_addr: Address,
 ) -> Result<Address> {
     let signer: PrivateKeySigner = evm_private_key.parse()?;
-    let read_provider = ProviderBuilder::new().connect_http(rpc_url.parse()?);
+    let read_provider =
+        ProviderBuilder::new().connect_reqwest(http::client().clone(), rpc_url.parse()?);
     let write_provider = ProviderBuilder::new()
         .wallet(signer)
-        .connect_http(rpc_url.parse()?);
+        .connect_reqwest(http::client().clone(), rpc_url.parse()?);
     let cache = read_cache(chain).await;
     deploy_or_reuse_sender_receiver(
         &cache,
@@ -378,7 +380,8 @@ pub(crate) fn list_gateway_chains(cfg: &ChainsConfig) -> Vec<String> {
 /// in the JSON load-test report. The URL is still useful for debugging, so
 /// we log the chain it failed for instead.
 pub(crate) async fn validate_evm_rpc(rpc_url: &str) -> Result<()> {
-    let provider = ProviderBuilder::new().connect_http(
+    let provider = ProviderBuilder::new().connect_reqwest(
+        http::client().clone(),
         rpc_url
             .parse()
             .map_err(|e| eyre::eyre!("invalid EVM RPC URL: {e}"))?,
@@ -407,8 +410,10 @@ pub(crate) async fn ensure_evm_contract_deployed(
     contract_label: &str,
     addr: Address,
 ) -> Result<()> {
-    let provider =
-        ProviderBuilder::new().connect_http(rpc_url.parse().map_err(|e| eyre::eyre!("{e}"))?);
+    let provider = ProviderBuilder::new().connect_reqwest(
+        http::client().clone(),
+        rpc_url.parse().map_err(|e| eyre::eyre!("{e}"))?,
+    );
     let code = retry_all("eth_getCode", || async { provider.get_code_at(addr).await })
         .await
         .map_err(|e| eyre::eyre!("eth_getCode for {contract_label} ({addr}) failed: {e}"))?;
@@ -990,10 +995,11 @@ pub(crate) async fn ensure_sender_receiver(
         )
     })?;
     let signer: PrivateKeySigner = pk.parse()?;
-    let read_provider = ProviderBuilder::new().connect_http(rpc_url.parse()?);
+    let read_provider =
+        ProviderBuilder::new().connect_reqwest(http::client().clone(), rpc_url.parse()?);
     let write_provider = ProviderBuilder::new()
         .wallet(signer)
-        .connect_http(rpc_url.parse()?);
+        .connect_reqwest(http::client().clone(), rpc_url.parse()?);
     let cache = read_cache(chain).await;
     let addr = deploy_or_reuse_sender_receiver(
         &cache,

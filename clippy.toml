@@ -9,6 +9,10 @@ disallowed-methods = [
     # 32638549694). All outbound HTTP goes through crate::http::client().
     { path = "reqwest::get", reason = "no timeout; use crate::http::client().get(url).send()" },
     { path = "reqwest::Client::new", reason = "no timeout; use crate::http::client()" },
+    { path = "alloy_transport_http::Http::new", reason = "creates an untimed reqwest::Client; use Http::with_client(crate::http::client().clone(), url)" },
+    { path = "alloy_provider::ProviderBuilder::connect_http", reason = "creates an untimed reqwest::Client; use connect_reqwest(crate::http::client().clone(), url)" },
+    { path = "alloy_rpc_client::ClientBuilder::http", reason = "creates an untimed reqwest::Client; use http_with_client(crate::http::client().clone(), url)" },
+    { path = "sui_rpc::client::Client::new", reason = "leaves response_headers_timeout disabled; construct via SuiClient in src/sui/rpc.rs" },
     { path = "solana_axelar_gateway::id", reason = "compile-time network ID; use Network::solana_gateway_id()" },
     { path = "solana_axelar_gas_service::id", reason = "compile-time network ID; use Network::solana_gas_service_id()" },
     { path = "solana_axelar_memo::id", reason = "compile-time network ID; use Network::solana_memo_id()" },

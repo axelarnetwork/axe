@@ -11,7 +11,8 @@ pub async fn run(ctx: &mut DeployContext) -> Result<()> {
         .gateway_deployer
         .ok_or_else(|| eyre::eyre!("no gatewayDeployer in state. Run init first"))?;
 
-    let provider = ProviderBuilder::new().connect_http(ctx.rpc_url.parse()?);
+    let provider =
+        ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), ctx.rpc_url.parse()?);
     let nonce = provider.get_transaction_count(gateway_deployer).await?;
     let pending = provider
         .get_transaction_count(gateway_deployer)
