@@ -181,7 +181,8 @@ async fn collect(
     let mut all_entries: Vec<EvmActivityEntry> = Vec::new();
 
     for entry in &contracts {
-        let provider = ProviderBuilder::new().connect_http(entry.rpc_url.parse()?);
+        let provider = ProviderBuilder::new()
+            .connect_reqwest(crate::http::client().clone(), entry.rpc_url.parse()?);
 
         let Ok(latest_block) = provider.get_block_number().await else {
             if !json_mode {

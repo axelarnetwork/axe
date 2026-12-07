@@ -90,6 +90,25 @@ pub struct SuiClient {
     endpoints: Vec<Endpoint>,
 }
 
+/// Per-RPC response-headers deadline for Sui gRPC calls, matching HTTP.
+const RESPONSE_HEADERS_TIMEOUT: Duration = crate::http::REQUEST_TIMEOUT;
+
+/// Construct a Sui gRPC client with a bounded response-headers timeout.
+/// `sui_rpc::Client::new` leaves response-headers timeout disabled by default,
+/// which lets a stalled unary call hang forever even while HTTP/2 keepalives
+/// stay healthy.
+fn new_grpc_client(url: &str) -> std::result::Result<sui_rpc::Client, Status> {
+    new_grpc_client_with_timeout(url, RESPONSE_HEADERS_TIMEOUT)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn new_grpc_client_with_timeout(
+    url: &str,
+    response_headers_timeout: Duration,
+) -> std::result::Result<sui_rpc::Client, Status> {
+    Ok(sui_rpc::Client::new(url)?.with_response_headers_timeout(response_headers_timeout))
+}
+
 impl SuiClient {
     pub fn new(rpc_url: &str) -> Self {
         let primary = rpc_url.trim_end_matches('/').to_string();
@@ -100,7 +119,7 @@ impl SuiClient {
         };
         let endpoints = std::iter::once(primary.as_str())
             .chain(fallbacks.iter().copied().filter(|u| *u != primary))
-            .filter_map(|url| match sui_rpc::Client::new(url) {
+            .filter_map(|url| match new_grpc_client(url) {
                 Ok(client) => Some(Endpoint {
                     url: url.to_string(),
                     client,
@@ -585,8 +604,12 @@ fn object_ref_from_proto(object: &Object) -> Result<ObjectReference> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::{Endpoint, MAINNET_FALLBACKS, SuiClient, TESTNET_FALLBACKS, event_matches};
+    use super::{
+        Endpoint, GetServiceInfoRequest, MAINNET_FALLBACKS, SuiClient, TESTNET_FALLBACKS,
+        event_matches,
+    };
 
     #[test]
     fn event_match_handles_both_event_shapes() {
@@ -596,6 +619,87 @@ mod tests {
         assert!(event_matches(&executed, "axelar", "0xab-1"));
         assert!(!event_matches(&executed, "axelar", "0xab-2"));
         assert!(!event_matches(&json!(null), "axelar", "0xab-1"));
+    }
+
+    /// Minimal HTTP/2 server that completes the handshake and answers SETTINGS
+    /// and PING frames (so HTTP/2 keepalives stay green) while never sending
+    /// response headers for any gRPC request.
+    async fn serve_stalled_h2() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let task = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut preface = [0u8; 24];
+            if stream.read_exact(&mut preface).await.is_err() {
+                return;
+            }
+            // Send an empty server SETTINGS frame.
+            if stream
+                .write_all(&[0, 0, 0, 0x04, 0x00, 0, 0, 0, 0])
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let mut header = [0u8; 9];
+            while stream.read_exact(&mut header).await.is_ok() {
+                let len = ((header[0] as usize) << 16)
+                    | ((header[1] as usize) << 8)
+                    | (header[2] as usize);
+                let frame_type = header[3];
+                let flags = header[4];
+                let mut payload = vec![0u8; len];
+                if stream.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                if frame_type == 0x04 && (flags & 0x01) == 0 {
+                    // SETTINGS without ACK -> reply with SETTINGS ACK.
+                    if stream
+                        .write_all(&[0, 0, 0, 0x04, 0x01, 0, 0, 0, 0])
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                } else if frame_type == 0x06 && (flags & 0x01) == 0 && payload.len() == 8 {
+                    // PING without ACK -> reply with PING ACK echoing payload.
+                    let mut ack = Vec::with_capacity(17);
+                    ack.extend_from_slice(&[0, 0, 8, 0x06, 0x01, 0, 0, 0, 0]);
+                    ack.extend_from_slice(&payload);
+                    if stream.write_all(&ack).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (url, task)
+    }
+
+    #[tokio::test]
+    async fn stalled_unary_rpc_times_out_before_response_headers() {
+        assert_eq!(
+            super::RESPONSE_HEADERS_TIMEOUT,
+            crate::http::REQUEST_TIMEOUT
+        );
+        let (url, _server) = serve_stalled_h2().await;
+        let mut grpc =
+            super::new_grpc_client_with_timeout(&url, std::time::Duration::from_millis(150))
+                .expect("client");
+
+        let timed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            grpc.ledger_client()
+                .get_service_info(GetServiceInfoRequest::default()),
+        )
+        .await;
+        let status = timed
+            .expect("Sui unary gRPC call should time out before headers instead of hanging")
+            .expect_err("stalled gRPC server must fail");
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status}");
     }
 
     /// Network probe for the hardcoded fallback gRPC endpoints. Run on demand
@@ -608,7 +712,7 @@ mod tests {
         for url in MAINNET_FALLBACKS.iter().chain(TESTNET_FALLBACKS) {
             // One endpoint at a time: `SuiClient::new` would mask a dead
             // endpoint with its fallbacks.
-            let grpc = match sui_rpc::Client::new(*url) {
+            let grpc = match super::new_grpc_client(url) {
                 Ok(grpc) => grpc,
                 Err(err) => {
                     dead.push(format!("{url}: {err}"));

@@ -13,7 +13,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 pub(super) async fn prove(ctx: &DeployContext, key: &str, saved: &Transaction) -> Result<String> {
-    let provider = ProviderBuilder::new().connect_http(ctx.rpc_url.parse()?);
+    let provider =
+        ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), ctx.rpc_url.parse()?);
     let session = session::current()?;
     eyre::ensure!(
         provider.get_chain_id().await? == session.plan.evm_chain_id,

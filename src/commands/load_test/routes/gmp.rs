@@ -11,6 +11,7 @@
 //! the top, then EVM↔Stellar, EVM↔Solana via Stellar, Sui sources, and
 //! finally Sui destinations.
 
+use crate::http;
 use crate::solana::load_keypair;
 use std::env;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -365,7 +366,8 @@ async fn prepare_evm_gmp_destination(
 ) -> Result<(Address, impl Provider)> {
     ensure_evm_contract_deployed(rpc_url, "destination AxelarGateway", contracts.gateway).await?;
     let signer_address = signer.address();
-    let read_provider = ProviderBuilder::new().connect_http(rpc_url.parse()?);
+    let read_provider =
+        ProviderBuilder::new().connect_reqwest(http::client().clone(), rpc_url.parse()?);
     if read_provider.get_balance(signer_address).await? == U256::ZERO {
         eyre::bail!(
             "EVM wallet {signer_address} has no funds on destination chain '{chain}'. \
@@ -374,7 +376,7 @@ async fn prepare_evm_gmp_destination(
     }
     let write_provider = ProviderBuilder::new()
         .wallet(signer)
-        .connect_http(rpc_url.parse()?);
+        .connect_reqwest(http::client().clone(), rpc_url.parse()?);
     let cache_key = format!("{chain}-evm-to-evm-dest");
     let cache = read_cache(&cache_key).await;
     let sender_receiver = deploy_or_reuse_sender_receiver(
@@ -860,7 +862,8 @@ pub(super) async fn run_evm_to_stellar(args: LoadTestArgs, sizing: RunSizing) ->
             eyre::eyre!("EVM private key required. Set EVM_PRIVATE_KEY or use --private-key")
         })?
         .parse::<PrivateKeySigner>()?;
-    let read_provider = ProviderBuilder::new().connect_http(evm_rpc_url.parse()?);
+    let read_provider =
+        ProviderBuilder::new().connect_reqwest(http::client().clone(), evm_rpc_url.parse()?);
     check_evm_balance(&read_provider, signer.address()).await?;
 
     let stellar_rpc = &args.destination_rpc;

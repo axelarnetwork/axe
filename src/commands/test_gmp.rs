@@ -409,7 +409,7 @@ async fn execute_config_destination(
             })?;
             let provider = ProviderBuilder::new()
                 .wallet(private_key.parse::<PrivateKeySigner>()?)
-                .connect_http(rpc.parse()?);
+                .connect_reqwest(crate::http::client().clone(), rpc.parse()?);
             let gateway = destination_config
                 .contract_address(ChainContract::AxelarGateway, destination)?
                 .parse()?;

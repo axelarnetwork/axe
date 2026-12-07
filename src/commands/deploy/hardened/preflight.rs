@@ -29,7 +29,8 @@ pub async fn validate(
     let root: Value = serde_json::from_slice(&tokio::fs::read(&state.target_json).await?)?;
     let chain = &root["chains"][state.axelar_id.as_str()];
     validate_chain_configuration(state, chain, plan)?;
-    let provider = ProviderBuilder::new().connect_http(state.rpc_url.parse()?);
+    let provider = ProviderBuilder::new()
+        .connect_reqwest(crate::http::client().clone(), state.rpc_url.parse()?);
     eyre::ensure!(
         provider.get_chain_id().await? == plan.evm_chain_id,
         "RPC is on the wrong EVM network"

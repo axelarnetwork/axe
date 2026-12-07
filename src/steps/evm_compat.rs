@@ -142,7 +142,7 @@ pub async fn run(ctx: &DeployContext, private_key: &str) -> Result<()> {
     let deployer_addr = signer.address();
     let provider = ProviderBuilder::new()
         .wallet(signer)
-        .connect_http(ctx.rpc_url.parse()?);
+        .connect_reqwest(crate::http::client().clone(), ctx.rpc_url.parse()?);
 
     ui::kv("rpc", &ctx.rpc_url);
     ui::kv("deployer", &format!("{deployer_addr}"));

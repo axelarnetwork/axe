@@ -32,7 +32,7 @@ pub async fn run(
     let deployer_addr = signer.address();
     let provider = ProviderBuilder::new()
         .wallet(signer)
-        .connect_http(ctx.rpc_url.parse()?);
+        .connect_reqwest(crate::http::client().clone(), ctx.rpc_url.parse()?);
 
     // Historical mainnet factories belonged to Interop. Deploy with our selected key
     // instead of requiring those keys or reusing their fixed addresses.

@@ -37,7 +37,8 @@ pub async fn check(ctx: &DeployContext, completed: Option<&str>) -> Result<()> {
 }
 
 async fn its_implementations(ctx: &DeployContext) -> Result<()> {
-    let provider = ProviderBuilder::new().connect_http(ctx.rpc_url.parse()?);
+    let provider =
+        ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), ctx.rpc_url.parse()?);
     for (proxy_name, implementation_name) in [
         ("InterchainTokenService", "InterchainTokenServiceImpl"),
         ("InterchainTokenFactory", "InterchainTokenFactoryImpl"),
@@ -142,7 +143,8 @@ async fn its(ctx: &DeployContext) -> Result<()> {
 }
 
 async fn operators(ctx: &DeployContext) -> Result<()> {
-    let provider = alloy::providers::ProviderBuilder::new().connect_http(ctx.rpc_url.parse()?);
+    let provider = alloy::providers::ProviderBuilder::new()
+        .connect_reqwest(crate::http::client().clone(), ctx.rpc_url.parse()?);
     let address =
         read_contract_address_by_name(&ctx.target_json, &ctx.axelar_id, "Operators").await?;
     let contract = crate::evm::Operators::new(address, &provider);

@@ -122,7 +122,8 @@ mod tests;
 
 pub async fn reconcile(key: &str, saved: &Transaction, rpc: &str) -> Result<()> {
     if let Transaction::Evm { intent, .. } = saved {
-        let provider = alloy::providers::ProviderBuilder::new().connect_http(rpc.parse()?);
+        let provider = alloy::providers::ProviderBuilder::new()
+            .connect_reqwest(crate::http::client().clone(), rpc.parse()?);
         resume(&provider, saved, *intent, key).await?;
     }
     Ok(())
