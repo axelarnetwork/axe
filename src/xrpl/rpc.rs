@@ -6,9 +6,9 @@
 use std::time::Duration;
 
 use eyre::{Result, eyre};
-use xrpl_api::{AccountInfoRequest, SubmitRequest, TxRequest};
+use xrpl_api::{AccountInfoRequest, FeeRequest, SubmitRequest, TxRequest};
 use xrpl_binary_codec::{serialize, sign::sign_transaction};
-use xrpl_types::{AccountId, Amount, PaymentTransaction};
+use xrpl_types::{AccountId, Amount, DropsAmount, PaymentTransaction, TransactionCommon};
 
 use super::helpers::signed_tx_hash_hex;
 use super::wallet::XrplWallet;
@@ -30,6 +30,11 @@ pub const LAST_LEDGER_SEQUENCE_BUMP: u32 = 26;
 /// applied) result. Backoff totals ~30 s, well inside the
 /// `LastLedgerSequence` window.
 const LOCAL_REJECTION_ATTEMPTS: u32 = 5;
+
+/// Most axe pays as one XRPL transaction fee, in drops (0.1 XRP). Escalated
+/// open-ledger fees reach a few thousand drops. Past this the ledger is
+/// pathological and failing beats overpaying.
+const MAX_FEE_DROPS: u64 = 100_000;
 
 /// Maximum txs returned by `account_tx` when scanning for an inbound
 /// `Payment` carrying a particular `message_id` memo. The XRPL public
@@ -152,6 +157,7 @@ impl XrplClient {
         .await
         .map_err(|e| eyre!("prepare_transaction failed: {e}"))?;
         tx.common = prepared;
+        self.apply_open_ledger_fee(&mut tx.common).await?;
         if let Some(lls) = tx.common.last_ledger_sequence {
             tx.common.last_ledger_sequence = Some(lls.saturating_add(LAST_LEDGER_SEQUENCE_BUMP));
         }
@@ -165,6 +171,28 @@ impl XrplClient {
         let req = SubmitRequest::new(tx_blob).fail_hard(true);
         self.submit_signed_blob(&req, &tx_hash).await?;
         Ok(tx_hash)
+    }
+
+    /// Raise `common.fee` to what the current open ledger charges, plus a
+    /// margin. `prepare_transaction` sets the unloaded base fee, which under
+    /// fee escalation can only queue, and once the queue is full rippled
+    /// answers `telCAN_NOT_QUEUE` however often the same blob is resubmitted
+    /// (mainnet cron run 47518384671).
+    pub async fn apply_open_ledger_fee(&self, common: &mut TransactionCommon) -> Result<()> {
+        let fees = crate::retry::retry_all("xrpl.fee", || self.inner.call(FeeRequest::new()))
+            .await
+            .map_err(|e| eyre!("fee query failed: {e}"))?;
+        let open_ledger: u64 = fees.drops.open_ledger_fee.parse().map_err(|e| {
+            eyre!(
+                "invalid open_ledger_fee {:?}: {e}",
+                fees.drops.open_ledger_fee
+            )
+        })?;
+        let prepared = common.fee.map_or(0, |fee| fee.drops());
+        let fee = escalated_fee(prepared, open_ledger);
+        common.fee =
+            Some(DropsAmount::from_drops(fee).map_err(|e| eyre!("invalid fee {fee}: {e}"))?);
+        Ok(())
     }
 
     /// Submit an already-signed transaction blob, retrying transient
@@ -386,9 +414,31 @@ fn is_local_rejection(engine_result: &str) -> bool {
     engine_result.starts_with("tel")
 }
 
+/// The fee to pay: the open-ledger fee plus 20%, since it can rise between
+/// the query and the submit, never below the prepared fee and never above
+/// [`MAX_FEE_DROPS`].
+fn escalated_fee(prepared: u64, open_ledger: u64) -> u64 {
+    open_ledger
+        .saturating_add(open_ledger / 5)
+        .max(prepared)
+        .min(MAX_FEE_DROPS)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_local_rejection;
+    use super::{MAX_FEE_DROPS, escalated_fee, is_local_rejection};
+
+    #[test]
+    fn fee_follows_the_open_ledger_within_bounds() {
+        // Unloaded ledger: the base fee plus margin.
+        assert_eq!(escalated_fee(10, 10), 12);
+        // Escalated ledger: pay enough to skip the queue.
+        assert_eq!(escalated_fee(10, 5_000), 6_000);
+        // Never below what prepare_transaction set.
+        assert_eq!(escalated_fee(50, 10), 50);
+        // A pathological ledger is capped.
+        assert_eq!(escalated_fee(10, 10_000_000), MAX_FEE_DROPS);
+    }
 
     #[test]
     fn only_tel_results_are_resubmittable() {

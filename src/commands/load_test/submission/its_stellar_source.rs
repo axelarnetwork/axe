@@ -17,6 +17,7 @@ use super::run_sizing::{RunSizing, SustainedPlan};
 use super::submitter::TransactionSubmitter;
 use super::sustained;
 use super::units::Stroops;
+use crate::retry::retry_all;
 use crate::stellar::{StellarClient, StellarWallet};
 use crate::ui;
 
@@ -178,10 +179,8 @@ async fn resolve_config_token(
         .token_decimals(&wallet.public_key_bytes, &token_address)
         .await?;
     let needed = required_balance(decimals, request.required_transfers);
-    let balance = client
-        .token_balance(wallet, &token_address, &wallet.public_key_bytes)
-        .await
-        .unwrap_or(0);
+    let balance =
+        read_token_balance(client, wallet, &token_address, &wallet.public_key_bytes).await?;
     if balance < needed {
         return Err(super::helpers::underfunded_config_axe(
             &request.source_chain,
@@ -327,6 +326,22 @@ fn parse_token_id(value: &str) -> StdResult<[u8; 32], TokenIdParseError> {
     bytes.try_into().map_err(|_| TokenIdParseError::Length)
 }
 
+/// `balance(account)` read by simulation, retried. A read must not submit a
+/// transaction (one dropped on mainnet and stalled the run for minutes), and
+/// a failed read must not pass for a zero balance (it then reported a funded
+/// wallet as holding 0 AXE, mainnet cron run 47454129958).
+async fn read_token_balance(
+    client: &StellarClient,
+    signer: &StellarWallet,
+    token_contract: &str,
+    account_pk: &[u8; 32],
+) -> Result<u128> {
+    retry_all("stellar token balance", || {
+        client.token_balance_view(&signer.public_key_bytes, token_contract, account_pk)
+    })
+    .await
+}
+
 fn required_balance(decimals: u32, required_transfers: usize) -> u128 {
     scale_to_decimals(WHOLE_TOKENS_PER_KEY, decimals).saturating_mul(required_transfers as u128)
 }
@@ -362,10 +377,13 @@ async fn reusable_cached_token(
         .token_decimals(&main_wallet.public_key_bytes, &token_address)
         .await?;
     let needed = required_balance(decimals, required_transfers);
-    let balance = client
-        .token_balance(main_wallet, &token_address, &main_wallet.public_key_bytes)
-        .await
-        .unwrap_or(0);
+    let balance = read_token_balance(
+        client,
+        main_wallet,
+        &token_address,
+        &main_wallet.public_key_bytes,
+    )
+    .await?;
     if balance < needed {
         ui::warn(&format!(
             "cached AXE token has insufficient supply ({balance} < {needed}), deploying fresh..."
@@ -394,10 +412,13 @@ pub(super) async fn distribute_token_balances(
     );
     let mut to_fund = Vec::new();
     for (index, wallet) in wallets.iter().enumerate() {
-        let balance = client
-            .token_balance(main_wallet, token_contract, &wallet.public_key_bytes)
-            .await
-            .unwrap_or(0);
+        let balance = read_token_balance(
+            client,
+            main_wallet,
+            token_contract,
+            &wallet.public_key_bytes,
+        )
+        .await?;
         if balance < amount_per_key {
             to_fund.push(index);
         }
