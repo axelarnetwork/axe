@@ -273,35 +273,9 @@ impl XrplClient {
         .await
         .map_err(|e| eyre!("account_tx({recipient}): {e}"))?;
 
-        for at in resp.transactions {
-            if !at.validated {
-                continue;
-            }
-            // We only care about Payments (the relayer broadcasts Payments).
-            let common = at.tx.common();
-            let Some(memos) = &common.memos else {
-                continue;
-            };
-            for m in memos {
-                let memo_type_decoded = m
-                    .memo_type
-                    .as_deref()
-                    .and_then(|h| hex::decode(h).ok())
-                    .and_then(|b| String::from_utf8(b).ok());
-                if memo_type_decoded.as_deref() != Some("message_id") {
-                    continue;
-                }
-                let memo_data_decoded = m
-                    .memo_data
-                    .as_deref()
-                    .and_then(|h| hex::decode(h).ok())
-                    .and_then(|b| String::from_utf8(b).ok());
-                if let Some(decoded) = memo_data_decoded
-                    && decoded.trim_start_matches("0x").to_lowercase() == target_lower
-                    && let Some(hash) = common.hash.clone()
-                {
-                    return Ok(Some(hash));
-                }
+        for at in &resp.transactions {
+            if let Some(hash) = matching_inbound_payment_hash(at, recipient, &target_lower) {
+                return Ok(Some(hash));
             }
         }
         Ok(None)
@@ -380,6 +354,46 @@ pub struct ValidatedTx {
     pub success: bool,
 }
 
+/// Return the tx hash when `entry` is a validated `tesSUCCESS` inbound
+/// `Payment` to `recipient` carrying a matching `message_id` memo.
+fn matching_inbound_payment_hash(
+    entry: &xrpl_api::AccountTransaction,
+    recipient: &str,
+    target_lower: &str,
+) -> Option<String> {
+    if !entry.validated || entry.meta.transaction_result != xrpl_api::TransactionResult::tesSUCCESS
+    {
+        return None;
+    }
+    let xrpl_api::Transaction::Payment(payment) = &entry.tx else {
+        return None;
+    };
+    if payment.destination != recipient {
+        return None;
+    }
+    let common = &payment.common;
+    let memos = common.memos.as_deref()?;
+    for m in memos {
+        let memo_type_decoded = decode_hex_utf8(m.memo_type.as_deref());
+        if memo_type_decoded.as_deref() != Some("message_id") {
+            continue;
+        }
+        let memo_data_decoded = decode_hex_utf8(m.memo_data.as_deref());
+        if let Some(decoded) = memo_data_decoded
+            && decoded.trim_start_matches("0x").to_lowercase() == target_lower
+            && let Some(hash) = common.hash.clone()
+        {
+            return Some(hash);
+        }
+    }
+    None
+}
+
+fn decode_hex_utf8(raw: Option<&str>) -> Option<String> {
+    raw.and_then(|h| hex::decode(h).ok())
+        .and_then(|b| String::from_utf8(b).ok())
+}
+
 /// True for rippled's `tel*` engine results: rejected locally, not applied
 /// or relayed, so the same signed blob may be resubmitted.
 fn is_local_rejection(engine_result: &str) -> bool {
@@ -388,7 +402,94 @@ fn is_local_rejection(engine_result: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_local_rejection;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::{XrplClient, is_local_rejection};
+
+    const RECIPIENT: &str = "rRecipientAddress11111111111111111";
+    const RELAYER: &str = "rRelayerAddress1111111111111111111";
+    const OTHER: &str = "rOtherAddress111111111111111111111";
+    const MESSAGE_ID: &str = "0xab12cd34-1";
+
+    fn memo_hex(text: &str) -> String {
+        hex::encode_upper(text.as_bytes())
+    }
+
+    fn account_tx_entry(tx: &Value, transaction_result: &str, validated: bool) -> Value {
+        json!({
+            "meta": {
+                "AffectedNodes": [],
+                "TransactionIndex": 0,
+                "TransactionResult": transaction_result,
+            },
+            "tx": tx,
+            "validated": validated,
+        })
+    }
+
+    fn payment_tx(account: &str, destination: &str, hash: &str, memo_msg_id: &str) -> Value {
+        json!({
+            "TransactionType": "Payment",
+            "Account": account,
+            "Destination": destination,
+            "Amount": "1000000",
+            "Fee": "12",
+            "Sequence": 1,
+            "hash": hash,
+            "Memos": [{
+                "Memo": {
+                    "MemoType": memo_hex("message_id"),
+                    "MemoData": memo_hex(memo_msg_id),
+                }
+            }],
+        })
+    }
+
+    async fn serve_account_tx(transactions: &[Value]) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let body = json!({
+            "result": {
+                "account": RECIPIENT,
+                "ledger_index_min": 1,
+                "ledger_index_max": 100,
+                "status": "success",
+                "validated": true,
+                "transactions": transactions,
+            }
+        })
+        .to_string();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                let byte = stream.read_u8().await.unwrap();
+                bytes.push(byte);
+                if bytes.ends_with(b"\r\n\r\n") {
+                    break bytes.len();
+                }
+            };
+            let headers = String::from_utf8_lossy(&bytes);
+            let length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap();
+            bytes.resize(header_end + length, 0);
+            stream.read_exact(&mut bytes[header_end..]).await.unwrap();
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(wire.as_bytes()).await.unwrap();
+        });
+        (url, task)
+    }
 
     #[test]
     fn only_tel_results_are_resubmittable() {
@@ -397,5 +498,94 @@ mod tests {
         assert!(!is_local_rejection("tesSUCCESS"));
         assert!(!is_local_rejection("tefPAST_SEQ"));
         assert!(!is_local_rejection("tecUNFUNDED_PAYMENT"));
+    }
+
+    #[tokio::test]
+    async fn matches_validated_successful_inbound_payment() {
+        let entry = account_tx_entry(
+            &payment_tx(RELAYER, RECIPIENT, "SUCCESS_HASH", "AB12CD34-1"),
+            "tesSUCCESS",
+            true,
+        );
+        let (url, server) = serve_account_tx(&[entry]).await;
+        let found = XrplClient::new(&url)
+            .find_inbound_with_message_id(RECIPIENT, MESSAGE_ID, None)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(found.as_deref(), Some("SUCCESS_HASH"));
+    }
+
+    #[tokio::test]
+    async fn ignores_validated_failed_tec_payment() {
+        let entry = account_tx_entry(
+            &payment_tx(RELAYER, RECIPIENT, "FAILED_HASH", MESSAGE_ID),
+            "tecUNFUNDED_PAYMENT",
+            true,
+        );
+        let (url, server) = serve_account_tx(&[entry]).await;
+        let found = XrplClient::new(&url)
+            .find_inbound_with_message_id(RECIPIENT, MESSAGE_ID, None)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(found, None);
+    }
+
+    #[tokio::test]
+    async fn ignores_outbound_payment_from_recipient() {
+        let entry = account_tx_entry(
+            &payment_tx(RECIPIENT, OTHER, "OUTBOUND_HASH", MESSAGE_ID),
+            "tesSUCCESS",
+            true,
+        );
+        let (url, server) = serve_account_tx(&[entry]).await;
+        let found = XrplClient::new(&url)
+            .find_inbound_with_message_id(RECIPIENT, MESSAGE_ID, None)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(found, None);
+    }
+
+    #[tokio::test]
+    async fn ignores_non_payment_transaction_with_message_id_memo() {
+        let account_set = json!({
+            "TransactionType": "AccountSet",
+            "Account": RECIPIENT,
+            "Fee": "12",
+            "Sequence": 1,
+            "hash": "ACCOUNT_SET_HASH",
+            "Memos": [{
+                "Memo": {
+                    "MemoType": memo_hex("message_id"),
+                    "MemoData": memo_hex(MESSAGE_ID),
+                }
+            }],
+        });
+        let entry = account_tx_entry(&account_set, "tesSUCCESS", true);
+        let (url, server) = serve_account_tx(&[entry]).await;
+        let found = XrplClient::new(&url)
+            .find_inbound_with_message_id(RECIPIENT, MESSAGE_ID, None)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(found, None);
+    }
+
+    #[tokio::test]
+    async fn ignores_unvalidated_payment() {
+        let entry = account_tx_entry(
+            &payment_tx(RELAYER, RECIPIENT, "UNVALIDATED_HASH", MESSAGE_ID),
+            "tesSUCCESS",
+            false,
+        );
+        let (url, server) = serve_account_tx(&[entry]).await;
+        let found = XrplClient::new(&url)
+            .find_inbound_with_message_id(RECIPIENT, MESSAGE_ID, None)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(found, None);
     }
 }
