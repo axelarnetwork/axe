@@ -403,46 +403,21 @@ impl DestinationVerifier for StellarDestinationVerifier {
             let mut observations = Vec::with_capacity(indices.len());
             for &index in indices {
                 let tx = &txs[index];
-                let approved = stellar_view_or_retry(
-                    self.client
-                        .gateway_is_message_approved(MessageApprovalQuery {
-                            signer_account_pk: &self.signer_pk,
-                            gateway_contract: &self.gateway_contract,
-                            source_chain,
-                            message_id: &tx.message_id,
-                            source_address: &tx.source_address,
-                            contract_address: &tx.gmp_destination_address,
-                            payload_hash: required_payload_hash(tx)?.0,
-                        })
-                        .await,
-                    "approval",
+                let status = observe_stellar_message(
+                    &self.client,
+                    tx.phase(),
+                    MessageApprovalQuery {
+                        signer_account_pk: &self.signer_pk,
+                        gateway_contract: &self.gateway_contract,
+                        source_chain,
+                        message_id: &tx.message_id,
+                        source_address: &tx.source_address,
+                        contract_address: &tx.gmp_destination_address,
+                        payload_hash: required_payload_hash(tx)?.0,
+                    },
                     &tx.message_id,
-                )?;
-                let status = match tx.phase() {
-                    Some(Phase::Approved) if approved == Some(true) => {
-                        DestinationStatus::Approved { command_id: None }
-                    }
-                    Some(Phase::Executed) => {
-                        let executed = stellar_view_or_retry(
-                            self.client
-                                .gateway_is_message_executed(
-                                    &self.signer_pk,
-                                    &self.gateway_contract,
-                                    source_chain,
-                                    &tx.message_id,
-                                )
-                                .await,
-                            "execution",
-                            &tx.message_id,
-                        )?;
-                        if executed == Some(true) {
-                            DestinationStatus::Executed { command_id: None }
-                        } else {
-                            DestinationStatus::Pending
-                        }
-                    }
-                    _ => DestinationStatus::Pending,
-                };
+                )
+                .await?;
                 observations.push(DestinationObservation { index, status });
             }
             Ok(observations)
@@ -498,12 +473,57 @@ impl DestinationVerifier for SuiDestinationVerifier {
     }
 }
 
+/// Observe a Stellar gateway message without missing fast approve-then-execute
+/// transitions: `is_message_approved` flips back to false once executed, so
+/// `Phase::Approved` checks `is_message_executed` first. `Phase::Executed`
+/// skips `is_message_approved` altogether.
+pub(super) async fn observe_stellar_message(
+    client: &StellarClient,
+    phase: Option<Phase>,
+    query: MessageApprovalQuery<'_>,
+    tx_message_id: &str,
+) -> Result<DestinationStatus> {
+    match phase {
+        Some(Phase::Approved | Phase::Executed) => {
+            let executed = stellar_view_or_retry(
+                client
+                    .gateway_is_message_executed(
+                        query.signer_account_pk,
+                        query.gateway_contract,
+                        query.source_chain,
+                        query.message_id,
+                    )
+                    .await,
+                "execution",
+                tx_message_id,
+            )?;
+            if executed == Some(true) {
+                return Ok(DestinationStatus::Executed { command_id: None });
+            }
+            if phase == Some(Phase::Executed) {
+                return Ok(DestinationStatus::Pending);
+            }
+            let approved = stellar_view_or_retry(
+                client.gateway_is_message_approved(query).await,
+                "approval",
+                tx_message_id,
+            )?;
+            if approved == Some(true) {
+                Ok(DestinationStatus::Approved { command_id: None })
+            } else {
+                Ok(DestinationStatus::Pending)
+            }
+        }
+        _ => Ok(DestinationStatus::Pending),
+    }
+}
+
 /// A Stellar gateway view answered `Some(bool)`, or `None` when the RPC call
 /// failed: the message stays in flight and is checked again next poll, the
 /// way EVM destinations already behave (mainnet solana -> stellar died on a
 /// connection loss after the message had executed). A non-bool answer is a
 /// real error.
-pub(super) fn stellar_view_or_retry(
+fn stellar_view_or_retry(
     result: Result<Option<bool>>,
     what: &str,
     message_id: &str,
@@ -523,8 +543,140 @@ pub(super) fn stellar_view_or_retry(
 }
 
 #[cfg(test)]
+pub(super) mod stellar_test_rpc {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Value, json};
+    use stellar_xdr::curr::{
+        HostFunction, InvokeHostFunctionOp, Limits, OperationBody, ReadXdr, ScVal,
+        TransactionEnvelope, WriteXdr,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinHandle;
+
+    pub(in crate::commands::load_test::verify) fn sample_contract_id(byte: u8) -> String {
+        stellar_strkey::Contract([byte; 32]).to_string()
+    }
+
+    fn invoked_function_name(request: &Value) -> String {
+        let tx_xdr = request["params"]["transaction"]
+            .as_str()
+            .expect("simulateTransaction request must include transaction XDR");
+        let TransactionEnvelope::Tx(env) =
+            TransactionEnvelope::from_xdr_base64(tx_xdr, Limits::none()).unwrap()
+        else {
+            panic!("expected V1 Stellar TransactionEnvelope");
+        };
+        let OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+            host_function: HostFunction::InvokeContract(invoke),
+            ..
+        }) = &env.tx.operations[0].body
+        else {
+            panic!("expected InvokeContract operation");
+        };
+        String::from_utf8_lossy(invoke.function_name.0.as_slice()).into_owned()
+    }
+
+    async fn read_json_rpc_request(stream: &mut TcpStream) -> Option<Value> {
+        let mut bytes = Vec::new();
+        let header_end = loop {
+            let Ok(byte) = stream.read_u8().await else {
+                return None;
+            };
+            bytes.push(byte);
+            if bytes.ends_with(b"\r\n\r\n") {
+                break bytes.len();
+            }
+        };
+        let headers = String::from_utf8_lossy(&bytes);
+        let length: usize = headers
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().unwrap())
+            })
+            .unwrap();
+        bytes.resize(header_end + length, 0);
+        stream.read_exact(&mut bytes[header_end..]).await.ok()?;
+        serde_json::from_slice(&bytes[header_end..]).ok()
+    }
+
+    /// Minimal Soroban JSON-RPC server answering `is_message_approved` and
+    /// `is_message_executed` view simulations with scripted booleans while
+    /// recording every invoked function name.
+    pub(in crate::commands::load_test::verify) async fn serve_gateway_views(
+        approved: bool,
+        executed: bool,
+    ) -> (String, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let Some(request) = read_json_rpc_request(&mut stream).await else {
+                    continue;
+                };
+                let function = invoked_function_name(&request);
+                let answer = match function.as_str() {
+                    "is_message_approved" => approved,
+                    "is_message_executed" => executed,
+                    other => panic!("unexpected Stellar gateway view call: {other}"),
+                };
+                recorded.lock().unwrap().push(function);
+                let xdr = ScVal::Bool(answer).to_xdr_base64(Limits::none()).unwrap();
+                let body = json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "latestLedger": 1,
+                        "results": [{ "auth": [], "xdr": xdr }],
+                    }
+                })
+                .to_string();
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(wire.as_bytes()).await;
+            }
+        });
+        (url, calls, task)
+    }
+}
+
+#[cfg(test)]
 mod stellar_view_tests {
-    use super::stellar_view_or_retry;
+    use std::time::Instant;
+
+    use alloy::primitives::{Address, FixedBytes};
+
+    use super::stellar_test_rpc::{sample_contract_id, serve_gateway_views};
+    use super::{
+        DestinationStatus, DestinationVerifier, StellarDestinationVerifier, stellar_view_or_retry,
+    };
+    use crate::commands::load_test::identifiers::PayloadHash;
+    use crate::commands::load_test::verify::PendingTx;
+    use crate::commands::load_test::verify::state::{PendingTxInput, Phase};
+    use crate::stellar::StellarClient;
+
+    fn gmp_pending_at(phase: Phase) -> PendingTx {
+        PendingTx::new(PendingTxInput {
+            idx: 0,
+            message_id: "0xdeadbeef-0".into(),
+            send_instant: Instant::now(),
+            source_address: "0x1111111111111111111111111111111111111111".into(),
+            contract_addr: Address::ZERO,
+            payload_hash: Some(PayloadHash::from(FixedBytes::from([1; 32]))),
+            payload_hash_hex: String::new(),
+            command_id: None,
+            gmp_destination_chain: "stellar".into(),
+            gmp_destination_address: sample_contract_id(2),
+            initial_phase: phase,
+        })
+    }
 
     #[test]
     fn rpc_failure_keeps_the_message_in_flight() {
@@ -539,6 +691,72 @@ mod stellar_view_tests {
     #[test]
     fn non_bool_answer_is_an_error() {
         assert!(stellar_view_or_retry(Ok(None), "approval", "m-1").is_err());
+    }
+
+    #[tokio::test]
+    async fn gmp_approved_phase_reports_executed_when_already_executed() {
+        let (url, _calls, server) = serve_gateway_views(false, true).await;
+        let verifier = StellarDestinationVerifier {
+            client: StellarClient::new(&url, "testnet").unwrap(),
+            gateway_contract: sample_contract_id(1),
+            signer_pk: [3; 32],
+        };
+        let txs = vec![gmp_pending_at(Phase::Approved)];
+        let observations = verifier.check("avalanche", &txs, &[0]).await.unwrap();
+        server.abort();
+        assert_eq!(
+            observations[0].status,
+            DestinationStatus::Executed { command_id: None }
+        );
+    }
+
+    #[tokio::test]
+    async fn gmp_executed_phase_skips_is_message_approved_rpc() {
+        let (url, calls, server) = serve_gateway_views(false, true).await;
+        let verifier = StellarDestinationVerifier {
+            client: StellarClient::new(&url, "testnet").unwrap(),
+            gateway_contract: sample_contract_id(1),
+            signer_pk: [3; 32],
+        };
+        let txs = vec![gmp_pending_at(Phase::Executed)];
+        let observations = verifier.check("avalanche", &txs, &[0]).await.unwrap();
+        server.abort();
+        assert_eq!(
+            observations[0].status,
+            DestinationStatus::Executed { command_id: None }
+        );
+        assert_eq!(*calls.lock().unwrap(), vec!["is_message_executed"]);
+    }
+
+    #[tokio::test]
+    async fn gmp_approved_phase_reports_approved_when_only_approved() {
+        let (url, _calls, server) = serve_gateway_views(true, false).await;
+        let verifier = StellarDestinationVerifier {
+            client: StellarClient::new(&url, "testnet").unwrap(),
+            gateway_contract: sample_contract_id(1),
+            signer_pk: [3; 32],
+        };
+        let txs = vec![gmp_pending_at(Phase::Approved)];
+        let observations = verifier.check("avalanche", &txs, &[0]).await.unwrap();
+        server.abort();
+        assert_eq!(
+            observations[0].status,
+            DestinationStatus::Approved { command_id: None }
+        );
+    }
+
+    #[tokio::test]
+    async fn gmp_approved_phase_stays_pending_when_not_approved_or_executed() {
+        let (url, _calls, server) = serve_gateway_views(false, false).await;
+        let verifier = StellarDestinationVerifier {
+            client: StellarClient::new(&url, "testnet").unwrap(),
+            gateway_contract: sample_contract_id(1),
+            signer_pk: [3; 32],
+        };
+        let txs = vec![gmp_pending_at(Phase::Approved)];
+        let observations = verifier.check("avalanche", &txs, &[0]).await.unwrap();
+        server.abort();
+        assert_eq!(observations[0].status, DestinationStatus::Pending);
     }
 }
 

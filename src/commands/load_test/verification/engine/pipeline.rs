@@ -888,50 +888,21 @@ impl DestinationVerifier for StellarItsDestinationVerifier {
             for &index in indices {
                 let tx = &txs[index];
                 let second_leg = required_second_leg(tx)?;
-                let status = match tx.phase() {
-                    Some(Phase::Approved) => {
-                        let approved = destination::stellar_view_or_retry(
-                            self.client
-                                .gateway_is_message_approved(crate::stellar::MessageApprovalQuery {
-                                    signer_account_pk: &self.signer_pk,
-                                    gateway_contract: &self.gateway_contract,
-                                    source_chain: "axelar",
-                                    message_id: &second_leg.message_id,
-                                    source_address: &second_leg.source_address,
-                                    contract_address: &second_leg.destination_address,
-                                    payload_hash: required_second_leg_payload_hash(tx)?.0,
-                                })
-                                .await,
-                            "approval",
-                            &tx.message_id,
-                        )?;
-                        if approved == Some(true) {
-                            DestinationStatus::Approved { command_id: None }
-                        } else {
-                            DestinationStatus::Pending
-                        }
-                    }
-                    Some(Phase::Executed) => {
-                        let executed = destination::stellar_view_or_retry(
-                            self.client
-                                .gateway_is_message_executed(
-                                    &self.signer_pk,
-                                    &self.gateway_contract,
-                                    "axelar",
-                                    &second_leg.message_id,
-                                )
-                                .await,
-                            "execution",
-                            &tx.message_id,
-                        )?;
-                        if executed == Some(true) {
-                            DestinationStatus::Executed { command_id: None }
-                        } else {
-                            DestinationStatus::Pending
-                        }
-                    }
-                    _ => DestinationStatus::Pending,
-                };
+                let status = destination::observe_stellar_message(
+                    &self.client,
+                    tx.phase(),
+                    crate::stellar::MessageApprovalQuery {
+                        signer_account_pk: &self.signer_pk,
+                        gateway_contract: &self.gateway_contract,
+                        source_chain: "axelar",
+                        message_id: &second_leg.message_id,
+                        source_address: &second_leg.source_address,
+                        contract_address: &second_leg.destination_address,
+                        payload_hash: required_second_leg_payload_hash(tx)?.0,
+                    },
+                    &tx.message_id,
+                )
+                .await?;
                 observations.push(DestinationObservation { index, status });
             }
             Ok(observations)
@@ -1767,9 +1738,11 @@ mod tests {
     use serde_json::json;
 
     use super::super::state::PendingTxInput;
+    use super::destination::stellar_test_rpc::{sample_contract_id, serve_gateway_views};
     use super::{
-        DestinationObservation, DestinationStatus, PayloadHash, PendingTx, Phase, SecondLeg,
-        apply_destination_observations, gmp_verdict_record, mark_timed_out_tx, parse_payload_hash,
+        DestinationObservation, DestinationStatus, DestinationVerifier, PayloadHash, PendingTx,
+        Phase, SecondLeg, StellarItsDestinationVerifier, apply_destination_observations,
+        gmp_verdict_record, mark_timed_out_tx, parse_payload_hash,
     };
     use crate::evm::test_rpc::serve;
 
@@ -1942,5 +1915,66 @@ mod tests {
         ));
         assert_eq!(txs[0].phase(), Some(Phase::Approved));
         assert!(txs[0].timing.approved_secs.is_none());
+    }
+
+    fn stellar_its_pending_at(phase: Phase) -> PendingTx {
+        let mut tx = pending_at(Phase::DiscoverSecondLeg);
+        let second_leg = SecondLeg {
+            message_id: "0xhub-7".into(),
+            payload_hash: PayloadHash::from(FixedBytes::from([3; 32])),
+            source_address: "hub".to_string(),
+            destination_address: sample_contract_id(2),
+        };
+        assert!(tx.discover_second_leg(second_leg, Phase::Approved));
+        if phase == Phase::Executed {
+            assert!(tx.approve_destination(None));
+        }
+        tx
+    }
+
+    #[tokio::test]
+    async fn stellar_its_approved_phase_reports_executed_when_already_executed() {
+        let (url, _calls, server) = serve_gateway_views(false, true).await;
+        let verifier =
+            StellarItsDestinationVerifier::new(&url, "testnet", sample_contract_id(1), [3; 32])
+                .unwrap();
+        let txs = vec![stellar_its_pending_at(Phase::Approved)];
+        let observations = verifier.check("avalanche", &txs, &[0]).await.unwrap();
+        server.abort();
+        assert_eq!(
+            observations[0].status,
+            DestinationStatus::Executed { command_id: None }
+        );
+    }
+
+    #[tokio::test]
+    async fn stellar_its_approved_phase_reports_approved_when_only_approved() {
+        let (url, _calls, server) = serve_gateway_views(true, false).await;
+        let verifier =
+            StellarItsDestinationVerifier::new(&url, "testnet", sample_contract_id(1), [3; 32])
+                .unwrap();
+        let txs = vec![stellar_its_pending_at(Phase::Approved)];
+        let observations = verifier.check("avalanche", &txs, &[0]).await.unwrap();
+        server.abort();
+        assert_eq!(
+            observations[0].status,
+            DestinationStatus::Approved { command_id: None }
+        );
+    }
+
+    #[tokio::test]
+    async fn stellar_its_executed_phase_skips_is_message_approved_rpc() {
+        let (url, calls, server) = serve_gateway_views(false, true).await;
+        let verifier =
+            StellarItsDestinationVerifier::new(&url, "testnet", sample_contract_id(1), [3; 32])
+                .unwrap();
+        let txs = vec![stellar_its_pending_at(Phase::Executed)];
+        let observations = verifier.check("avalanche", &txs, &[0]).await.unwrap();
+        server.abort();
+        assert_eq!(
+            observations[0].status,
+            DestinationStatus::Executed { command_id: None }
+        );
+        assert_eq!(*calls.lock().unwrap(), vec!["is_message_executed"]);
     }
 }
