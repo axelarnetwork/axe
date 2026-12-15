@@ -67,7 +67,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Resolve requested suite
         id: options
@@ -91,7 +91,7 @@ jobs:
       - name: Download pre-built axe (${{ github.sha }})
         id: download_axe
         continue-on-error: true
-        uses: dawidd6/action-download-artifact@v6
+        uses: dawidd6/action-download-artifact@v17
         with:
           workflow: build-axe.yml
           name: axe-${{ github.sha }}

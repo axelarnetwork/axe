@@ -301,7 +301,11 @@ impl EvmEndpoints {
         crate::retry::retry_async(
             "broadcast evm tx",
             crate::retry::FALLBACK_ATTEMPTS,
-            |e: &eyre::Report| crate::retry::is_transient_default(e) || is_pending_state_error(e),
+            |e: &eyre::Report| {
+                crate::retry::is_transient_default(e)
+                    || is_pending_state_error(e)
+                    || is_sequencer_forwarding_failure(e)
+            },
             || async {
                 let mut errors: Vec<eyre::Report> = Vec::new();
                 let mut accepted = false;
@@ -348,6 +352,15 @@ pub fn deterministic_view_failure<E: std::fmt::Display>(err: &E) -> bool {
 pub fn is_pending_state_error<E: std::fmt::Display>(err: &E) -> bool {
     err.to_string()
         .contains("state not available for pending block")
+}
+
+/// Arbitrum Nitro's answer when the RPC node cannot reach any sequencer to
+/// forward a raw transaction to (Robinhood, mainnet cron run 49429457855,
+/// while the chain kept producing blocks). The tx was not published, so
+/// re-broadcasting the same signed bytes is safe.
+fn is_sequencer_forwarding_failure<E: std::fmt::Display>(err: &E) -> bool {
+    err.to_string()
+        .contains("failed to publish transaction to any of the forwarding targets")
 }
 
 /// Whether the fill died because the chain predates EIP-1559.
@@ -1239,9 +1252,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use alloy::primitives::Address;
+    use alloy::consensus::{SignableTransaction as _, TxEip1559, TxEnvelope};
+    use alloy::primitives::{Address, TxKind};
     use alloy::providers::{Provider as _, ProviderBuilder};
-    use alloy::rpc::{client::RpcClient, types::TransactionRequest};
+    use alloy::rpc::{client::RpcClient, json_rpc::ErrorPayload, types::TransactionRequest};
+    use alloy::signers::{SignerSync as _, local::PrivateKeySigner};
     use alloy::transports::mock::Asserter;
 
     use super::{
@@ -1280,6 +1295,61 @@ mod tests {
                     .erased(),
             ],
         }
+    }
+
+    fn signed_transfer() -> TxEnvelope {
+        let tx = TxEip1559 {
+            chain_id: 1,
+            gas_limit: 21_000,
+            max_fee_per_gas: 10,
+            max_priority_fee_per_gas: 1,
+            to: TxKind::Call(Address::repeat_byte(4)),
+            ..Default::default()
+        };
+        let signature = PrivateKeySigner::random()
+            .sign_hash_sync(&tx.signature_hash())
+            .unwrap();
+        tx.into_signed(signature).into()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn broadcast_retries_while_the_sequencer_is_unreachable() {
+        let asserter = Asserter::new();
+        asserter.push_failure(ErrorPayload {
+            code: -32000,
+            message: "failed to publish transaction to any of the forwarding targets".into(),
+            data: None,
+        });
+        let envelope = signed_transfer();
+        asserter.push_success(envelope.tx_hash());
+
+        let sent = mocked_endpoints(asserter.clone())
+            .broadcast_raw(&envelope)
+            .await
+            .unwrap();
+
+        assert_eq!(sent, *envelope.tx_hash());
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn broadcast_returns_a_deterministic_rejection_without_retrying() {
+        let asserter = Asserter::new();
+        asserter.push_failure(ErrorPayload {
+            code: -32000,
+            message: "insufficient funds for gas * price + value".into(),
+            data: None,
+        });
+        let envelope = signed_transfer();
+        asserter.push_success(envelope.tx_hash());
+
+        let error = mocked_endpoints(asserter.clone())
+            .broadcast_raw(&envelope)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("insufficient funds"));
+        assert_eq!(asserter.read_q().len(), 1);
     }
 
     #[tokio::test]

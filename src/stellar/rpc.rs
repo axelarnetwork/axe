@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use ed25519_dalek::Signer;
 use eyre::{Result, eyre};
 use sha2::{Digest, Sha256};
-use stellar_rpc_client::Client as RpcClient;
+use stellar_rpc_client::{Client as RpcClient, SimulateTransactionResponse};
 use stellar_xdr::curr::{
     AccountId, Asset, BytesM, ContractId, CreateAccountOp, DecoratedSignature, Hash, HostFunction,
     InvokeContractArgs, InvokeHostFunctionOp, Limits, Memo, MuxedAccount, Operation, OperationBody,
@@ -44,6 +44,28 @@ const MAX_SOROBAN_INCLUSION_FEE: u32 = 20_000_000;
 /// rebuilding the envelope with a higher fee cannot double-send.
 fn is_insufficient_fee<E: std::fmt::Display>(error: &E) -> bool {
     format!("{error}").contains("TxInsufficientFee")
+}
+
+/// The RPC node failing to read its own ledger state, e.g. "could not read
+/// the ledger state at ledger N: could not query captive core: http request
+/// failed with non-200 status code (404)" (mainnet cron run 48905965528).
+/// Another attempt can succeed, unlike a contract error in the same field.
+fn is_unserved_simulation(error: &str) -> bool {
+    error.contains("could not read the ledger state") || error.contains("captive core")
+}
+
+/// Soroban RPC returns both contract failures and its own ledger-read
+/// failures in `sim.error` of a successful response. Surface the latter as
+/// an `Err` so the caller's retry loop sees it. Contract errors pass through.
+fn reject_unserved_simulation(
+    sim: SimulateTransactionResponse,
+) -> Result<SimulateTransactionResponse> {
+    match &sim.error {
+        Some(err) if is_unserved_simulation(err) => {
+            Err(eyre!("Stellar RPC could not serve the simulation: {err}"))
+        }
+        _ => Ok(sim),
+    }
 }
 // Stellar bills `min(submitted_fee, market_clearing_fee)` per op — a high
 // submitted fee buys priority but doesn't actually pay more when the
@@ -562,15 +584,18 @@ impl StellarClient {
         let sim = crate::retry::retry_async(
             "stellar.simulate_invoke",
             crate::retry::FALLBACK_ATTEMPTS,
-            crate::retry::is_transient_default,
+            |e: &eyre::Report| {
+                crate::retry::is_transient_default(e) || is_unserved_simulation(&e.to_string())
+            },
             || async {
                 self.rpc
                     .simulate_transaction_envelope(&envelope, None)
                     .await
+                    .map_err(|e| eyre!("simulate_transaction_envelope: {e}"))
+                    .and_then(reject_unserved_simulation)
             },
         )
-        .await
-        .map_err(|e| eyre!("simulate_transaction_envelope: {e}"))?;
+        .await?;
         if let Some(err) = &sim.error {
             return Err(eyre!("Stellar simulation failed: {err}"));
         }
@@ -1100,9 +1125,10 @@ impl StellarClient {
             self.rpc
                 .simulate_transaction_envelope(&envelope, None)
                 .await
+                .map_err(|e| eyre!("simulate_transaction_envelope: {e}"))
+                .and_then(reject_unserved_simulation)
         })
-        .await
-        .map_err(|e| eyre!("simulate_transaction_envelope: {e}"))?;
+        .await?;
         if let Some(err) = sim.error {
             return Err(eyre!("Stellar simulate failed: {err}"));
         }
@@ -1278,4 +1304,50 @@ fn find_event_index(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use stellar_rpc_client::SimulateTransactionResponse;
+
+    use super::reject_unserved_simulation;
+
+    fn simulation_with_error(error: &str) -> SimulateTransactionResponse {
+        SimulateTransactionResponse {
+            error: Some(error.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_ledger_read_failure_becomes_a_retryable_error() {
+        let sim = simulation_with_error(
+            "could not read the ledger state at ledger 65948802: could not query captive core: \
+             http request failed with non-200 status code (404)",
+        );
+
+        let error = reject_unserved_simulation(sim).unwrap_err();
+
+        assert!(error.to_string().contains("could not serve the simulation"));
+    }
+
+    #[test]
+    fn a_contract_error_reaches_the_caller_unchanged() {
+        let contract_error = "HostError: Error(Contract, #4)";
+        let sim = simulation_with_error(contract_error);
+
+        let passed = reject_unserved_simulation(sim).unwrap();
+
+        assert_eq!(passed.error.as_deref(), Some(contract_error));
+    }
+
+    #[test]
+    fn a_clean_simulation_passes_through() {
+        assert!(
+            reject_unserved_simulation(SimulateTransactionResponse::default())
+                .unwrap()
+                .error
+                .is_none()
+        );
+    }
 }

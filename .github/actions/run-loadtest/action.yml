@@ -264,7 +264,7 @@ runs:
     - name: Download pre-built axe (${{ github.sha }})
       id: download_axe
       continue-on-error: true
-      uses: dawidd6/action-download-artifact@v6
+      uses: dawidd6/action-download-artifact@v17
       with:
         workflow: build-axe.yml
         name: axe-${{ github.sha }}
@@ -421,7 +421,7 @@ runs:
 
     - name: Upload load-test report
       if: always() && steps.report_present.outputs.found == 'true'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: loadtest-report-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.artifact_suffix }}
         path: axe-load-test-logs/*.json

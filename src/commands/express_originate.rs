@@ -29,6 +29,7 @@ use eyre::{Result, eyre};
 
 use crate::evm::{EvmEndpoints, send_tx_robust};
 use crate::retry::retry_with_fallback_all;
+use crate::rpc_liveness::{RpcFamily, skip_unreachable};
 use crate::timing::EVM_TX_RECEIPT_TIMEOUT;
 use crate::types::Network;
 use crate::ui;
@@ -404,10 +405,15 @@ pub async fn originate_from_config(
         .contract_address(crate::config::ChainContract::AxelarGateway, &source_chain)?
         .parse()?;
 
-    let rpc = inputs
-        .source_rpc
-        .or_else(|| chain.rpc.clone())
-        .ok_or_else(|| eyre!("no RPC for source chain '{source_chain}'"))?;
+    let source_rpc_urls = skip_unreachable(
+        RpcFamily::Evm,
+        &source_chain,
+        rpc_candidates(inputs.source_rpc, chain.rpc.clone()),
+    )
+    .await;
+    if source_rpc_urls.is_empty() {
+        return Err(eyre!("no RPC for source chain '{source_chain}'"));
+    }
 
     let signer: PrivateKeySigner = inputs.private_key.trim_start_matches("0x").parse()?;
     let recipient = signer.address();
@@ -415,7 +421,7 @@ pub async fn originate_from_config(
     let hash = originate(
         &signer,
         OriginateArgs {
-            source_rpc_urls: vec![rpc],
+            source_rpc_urls,
             source_gateway: gateway,
             app_address: inputs
                 .app_address
@@ -436,6 +442,17 @@ pub async fn originate_from_config(
     Ok(format!("{hash:#x}"))
 }
 
+/// The private RPC first, when set, then the chains-config RPC as failover.
+fn rpc_candidates(private: Option<String>, config: Option<String>) -> Vec<String> {
+    let mut urls: Vec<String> = private.into_iter().filter(|url| !url.is_empty()).collect();
+    if let Some(url) = config
+        && !urls.contains(&url)
+    {
+        urls.push(url);
+    }
+    urls
+}
+
 #[cfg(test)]
 mod tests {
     use alloy::primitives::{Address, Bytes, FixedBytes, U256, address};
@@ -443,8 +460,25 @@ mod tests {
 
     use super::{
         IAxelarApp, INTAKE_MODE_APPROVAL, OriginateArgs, SEND_KIND_GATEWAY_TOKEN,
-        encode_delivery_envelope, express_call_params,
+        encode_delivery_envelope, express_call_params, rpc_candidates,
     };
+
+    #[test]
+    fn the_private_rpc_leads_and_the_config_rpc_is_the_failover() {
+        let private = Some("https://private".to_owned());
+        let config = Some("https://public".to_owned());
+
+        assert_eq!(
+            rpc_candidates(private, config.clone()),
+            ["https://private", "https://public"]
+        );
+        assert_eq!(rpc_candidates(None, config.clone()), ["https://public"]);
+        assert_eq!(
+            rpc_candidates(Some(String::new()), config.clone()),
+            ["https://public"]
+        );
+        assert_eq!(rpc_candidates(config.clone(), config), ["https://public"]);
+    }
 
     #[test]
     fn call_and_send_matches_the_deployed_quote_aware_selector() {

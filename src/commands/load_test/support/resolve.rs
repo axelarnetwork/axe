@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::TestType;
 use super::chain_names::{AxelarChainId, ConfigChainId, RpcUrl};
 use crate::config::{ChainConfig, ChainsConfig};
+use crate::rpc_liveness::{RpcFamily, skip_unreachable};
 use crate::types::Network;
 use crate::ui;
 
@@ -219,15 +220,15 @@ pub(crate) async fn resolve_from_config(
             eyre::eyre!("no RPC URL for destination chain '{destination_chain}' in config")
         })?;
 
-    // Treat an empty override the same as no override (callers passing
-    // `--source-rpc ""` or an unset env var that became Some("") should fall
-    // through to the config default, not bail with "invalid RPC URL ''").
-    let resolved_source_rpc = source_rpc_override
-        .filter(|s| !s.is_empty())
-        .unwrap_or(source_rpc);
-    let resolved_destination_rpc = destination_rpc_override
-        .filter(|s| !s.is_empty())
-        .unwrap_or(destination_rpc);
+    let resolved_source_rpc =
+        reachable_rpc(chains, &source_chain, source_rpc_override, source_rpc).await;
+    let resolved_destination_rpc = reachable_rpc(
+        chains,
+        &destination_chain,
+        destination_rpc_override,
+        destination_rpc,
+    )
+    .await;
     // RPC URLs are intentionally not printed — keeps secret/private endpoints
     // out of run logs. GH Actions also auto-masks values that came from
     // secrets, but we'd rather not surface RPCs at all.
@@ -242,6 +243,32 @@ pub(crate) async fn resolve_from_config(
         destination_rpc: RpcUrl::new(resolved_destination_rpc)?,
         private_key: private_key_override,
     })
+}
+
+/// The RPC override when it answers, else the chains-config RPC. An empty
+/// override counts as none (`--source-rpc ""`, or an unset workflow secret),
+/// so it falls through to the config default instead of failing as an
+/// invalid URL.
+async fn reachable_rpc(
+    chains: &HashMap<String, ChainConfig>,
+    chain_id: &str,
+    rpc_override: Option<String>,
+    config_rpc: String,
+) -> String {
+    let Some(private) = rpc_override.filter(|url| !url.is_empty()) else {
+        return config_rpc;
+    };
+    let family = chain_type(chains, chain_id)
+        .as_deref()
+        .and_then(RpcFamily::from_chain_type);
+    let Some(family) = family.filter(|_| private != config_rpc) else {
+        return private;
+    };
+    skip_unreachable(family, chain_id, vec![private.clone(), config_rpc])
+        .await
+        .into_iter()
+        .next()
+        .unwrap_or(private)
 }
 
 /// Auto-detect source/destination chains for a known test type.

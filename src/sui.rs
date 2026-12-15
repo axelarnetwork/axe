@@ -32,5 +32,5 @@ pub use its::{
     InterchainTransferRequest, SuiItsContractsConfig, read_sui_its_config,
     send_its_interchain_transfer,
 };
-pub use rpc::SuiClient;
+pub use rpc::{SuiClient, endpoint_answers};
 pub use wallet::SuiWallet;

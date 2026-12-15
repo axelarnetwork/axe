@@ -253,7 +253,7 @@ jobs:
       XRPL_EVM_MAINNET_RPC:        ${{ secrets.XRPL_EVM_MAINNET_RPC }}
       XRPL_EVM_TESTNET_RPC:        ${{ secrets.XRPL_EVM_TESTNET_RPC }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Match `run-loadtest`'s build-or-download strategy so the preflight
       # uses the same binary as the matrix and a code change automatically
@@ -266,7 +266,7 @@ jobs:
       - name: Download pre-built axe (${{ github.sha }})
         id: download_axe
         continue-on-error: true
-        uses: dawidd6/action-download-artifact@v6
+        uses: dawidd6/action-download-artifact@v17
         with:
           workflow: build-axe.yml
           name: axe-${{ github.sha }}
@@ -391,7 +391,7 @@ jobs:
       XRPL_EVM_TESTNET_RPC:        ${{ secrets.XRPL_EVM_TESTNET_RPC }}
       XRPL_EVM_STAGENET_RPC:       ${{ secrets.XRPL_EVM_STAGENET_RPC }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - id: route_test
         uses: ./.github/actions/run-loadtest
         with:
@@ -428,7 +428,7 @@ jobs:
           printf '%s|%s|%s\n' "$ROUTE_NAME" "$STATUS" "$ROUTE_NOTES" > "route-results/$IDX.txt"
 
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: route-status-${{ strategy.job-index }}
           path: route-results/${{ strategy.job-index }}.txt
@@ -439,7 +439,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Collect per-route status artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           pattern: route-status-*
           merge-multiple: true

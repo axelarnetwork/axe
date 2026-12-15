@@ -12,6 +12,7 @@ mod its_hub;
 mod mcp;
 mod preflight;
 mod retry;
+mod rpc_liveness;
 mod shutdown;
 mod solana;
 mod state;
