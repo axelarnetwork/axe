@@ -20,6 +20,7 @@ use solana_sdk::signature::Signer;
 use crate::commands::load_test::overlay_axe_entry;
 use crate::config::{ChainConfig, ChainsConfig};
 use crate::config_source;
+use crate::rpc_liveness::{RpcFamily, skip_unreachable};
 use crate::solana::{load_keypair, rpc_client};
 use crate::stellar::{StellarClient, StellarWallet};
 use crate::sui::{SuiClient, SuiWallet};
@@ -53,6 +54,16 @@ impl ChainKind {
             Self::Sui => "Sui",
             Self::Stellar => "Stellar",
             Self::Xrpl => "XRPL",
+        }
+    }
+
+    const fn rpc_family(self) -> RpcFamily {
+        match self {
+            Self::Evm => RpcFamily::Evm,
+            Self::Solana => RpcFamily::Solana,
+            Self::Sui => RpcFamily::Sui,
+            Self::Stellar => RpcFamily::Stellar,
+            Self::Xrpl => RpcFamily::Xrpl,
         }
     }
 
@@ -612,7 +623,7 @@ async fn probe_axe(
         .ok_or_else(|| eyre!("chain '{}' not in {network} config", target.chain_key))?;
     let (token, decimals) = axe_token(chain, &target.chain_key, network).await?;
     let token = token.as_str();
-    let candidates = rpc_candidates(&target.chain_key, network, chain)?;
+    let candidates = live_rpc_candidates(target, network, chain).await?;
     let mut last_err = None;
     for (i, rpc_url) in candidates.iter().enumerate() {
         let probed = match target.kind {
@@ -738,6 +749,17 @@ fn rpc_candidates(chain_key: &str, network: Network, chain: &ChainConfig) -> Res
     Ok(candidates)
 }
 
+/// [`rpc_candidates`] starting from the first one that answers, so a dead
+/// private RPC costs one short liveness call instead of a retried probe.
+async fn live_rpc_candidates(
+    target: &ChainTarget,
+    network: Network,
+    chain: &ChainConfig,
+) -> Result<Vec<String>> {
+    let candidates = rpc_candidates(&target.chain_key, network, chain)?;
+    Ok(skip_unreachable(target.kind.rpc_family(), &target.chain_key, candidates).await)
+}
+
 async fn probe_balance(
     config: &ChainsConfig,
     target: &ChainTarget,
@@ -747,7 +769,7 @@ async fn probe_balance(
         .chains
         .get(&target.chain_key)
         .ok_or_else(|| eyre!("chain '{}' not in {network} config", target.chain_key))?;
-    let candidates = rpc_candidates(&target.chain_key, network, chain)?;
+    let candidates = live_rpc_candidates(target, network, chain).await?;
     let mut last_err = None;
     for (i, rpc_url) in candidates.iter().enumerate() {
         let probed = match target.kind {
