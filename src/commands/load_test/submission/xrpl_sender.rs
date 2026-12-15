@@ -107,6 +107,9 @@ async fn submit_single(submission: TransferSubmission) -> TxMetrics {
         Ok(common) => tx.common = common,
         Err(e) => return fail_metrics(submit_start, &source_addr, &format!("prepare: {e}")),
     }
+    if let Err(e) = client.apply_open_ledger_fee(&mut tx.common).await {
+        return fail_metrics(submit_start, &source_addr, &format!("fee: {e}"));
+    }
 
     // The SDK's `prepare_transaction` sets `LastLedgerSequence = validated + 4`,
     // which is only ~16 seconds and frequently expires before inclusion under

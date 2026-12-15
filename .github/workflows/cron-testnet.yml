@@ -36,6 +36,11 @@ jobs:
       # have min: 0, so the smallest nonzero amount exercises the exact same
       # front-and-reimburse path with nothing at stake.
       amount: '1'
+      # 0.01 AVAX. Express gateway transfers from this wallet to
+      # ethereum-sepolia pay about 0.0011 AVAX and get expressed, so this
+      # keeps ~9x headroom. The 0.35 AVAX default exceeds what the testnet
+      # wallet holds and made every run fail before sending.
+      gas_value: '10000000000000000'
     secrets: inherit
 
   testnet-its:

@@ -1007,34 +1007,8 @@ impl StellarClient {
         .await
     }
 
-    /// Query `balance(account)` on a SAC token contract.
-    pub async fn token_balance(
-        &self,
-        wallet: &StellarWallet,
-        token_contract: &str,
-        account_pk: &[u8; 32],
-    ) -> Result<u128> {
-        let account_v = scval_address_account(account_pk);
-        let invoked = self
-            .invoke_contract(
-                wallet,
-                token_contract,
-                "balance",
-                vec![account_v],
-                BASE_FEE_VIEW,
-                None,
-            )
-            .await?;
-        Ok(invoked
-            .return_value
-            .as_ref()
-            .and_then(scval_to_u128)
-            .unwrap_or(0))
-    }
-
     /// Read-only `balance(account)` via simulate — no tx submitted, no fee, no
-    /// sequence consumed. Companion to [`Self::token_balance`] (which submits);
-    /// use this on read/preflight paths where signing a tx would be wrong.
+    /// sequence consumed.
     pub async fn token_balance_view(
         &self,
         signer_account_pk: &[u8; 32],

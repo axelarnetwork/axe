@@ -18,6 +18,8 @@
 //! ordinary two-phase monitor, so a pass means the service fronted the funds
 //! and was reimbursed by the canonical `executeWithToken`.
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use alloy::primitives::{Address, Bytes, FixedBytes, U256};
 use alloy::rpc::types::TransactionRequest;
 use alloy::signers::local::PrivateKeySigner;
@@ -63,6 +65,11 @@ const SEND_KIND_GATEWAY_TOKEN: u8 = 1;
 /// `IntakeMode::Approval` - a plain ERC20 allowance granted to AxelarApp.
 const INTAKE_MODE_APPROVAL: u8 = 2;
 
+/// How long the transfer stays valid before AxelarApp rejects it with
+/// `QuoteExpired`. No quote stands behind it, so this only bounds a
+/// broadcast that sits unmined.
+const ACTION_DEADLINE: Duration = Duration::from_secs(60 * 60);
+
 sol! {
     #[sol(rpc)]
     interface IGatewayTokens {
@@ -78,24 +85,37 @@ sol! {
 
     struct TokenPermissions { address token; uint256 amount; }
     struct PermitTransferFrom { TokenPermissions permitted; uint256 nonce; uint256 deadline; }
-    struct InterchainSendParams { bytes32 tokenId; bytes destinationAddress; uint256 gasValue; }
+    struct InterchainSendParams {
+        bytes32 tokenId;
+        string destinationChain;
+        bytes destinationAddress;
+        bytes destinationPayload;
+    }
     struct GatewaySendParams {
         string tokenSymbol;
+        string destinationChain;
         string destinationContractAddress;
         address gasRefundRecipient;
         bool enableExpress;
+        bytes destinationPayload;
     }
+    struct SameChainSendParams { address outputToken; address recipient; }
+    // The quote-aware layout from axelar-app `IAxelarApp.sol`, the only one
+    // the upgraded mainnet and testnet proxies dispatch.
     struct CallAndSendParams {
         uint8 kind;
         uint8 intakeMode;
-        uint256 amount;
-        string destinationChain;
+        uint256 inputAmount;
+        uint256 minOutputAmount;
+        uint256 gasValue;
+        uint64 deadline;
+        bytes32 actionNonce;
         PermitTransferFrom permit;
         bytes signature;
         bytes sourcePayload;
-        bytes destinationPayload;
         InterchainSendParams interchainSend;
         GatewaySendParams gatewaySend;
+        SameChainSendParams sameChainSend;
     }
 
     #[sol(rpc)]
@@ -138,42 +158,14 @@ pub async fn originate(signer: &PrivateKeySigner, args: OriginateArgs) -> Result
 
     ensure_allowance(&endpoints, signer, token, args.app_address, args.amount).await?;
 
-    // AxelarApp's destination envelope: the recipient, a fallback holder for a
-    // failed delivery, and an optional destination-side multicall (empty here,
-    // so the tokens are simply forwarded to `recipient`).
-    let envelope = encode_delivery_envelope(args.recipient, sender);
-
-    let params = CallAndSendParams {
-        kind: SEND_KIND_GATEWAY_TOKEN,
-        intakeMode: INTAKE_MODE_APPROVAL,
-        amount: args.amount,
-        destinationChain: args.destination_chain.clone(),
-        permit: PermitTransferFrom {
-            permitted: TokenPermissions {
-                token,
-                amount: args.amount,
-            },
-            nonce: U256::ZERO,
-            deadline: U256::ZERO,
-        },
-        signature: Bytes::new(),
-        sourcePayload: Bytes::new(),
-        destinationPayload: envelope,
-        interchainSend: InterchainSendParams {
-            tokenId: FixedBytes::<32>::ZERO,
-            destinationAddress: Bytes::new(),
-            gasValue: U256::ZERO,
-        },
-        gatewaySend: GatewaySendParams {
-            tokenSymbol: symbol.clone(),
-            destinationContractAddress: args.app_address.to_string(),
-            gasRefundRecipient: sender,
-            // Routes gas through payNativeGasForExpressCallWithToken, which is
-            // what marks the call as express-eligible for the service.
-            enableExpress: true,
-        },
-    };
-
+    let params = express_call_params(
+        &args,
+        sender,
+        token,
+        symbol,
+        action_deadline()?,
+        random_action_nonce(),
+    );
     let call = IAxelarApp::callAndSendCall { params };
     let tx = TransactionRequest::default()
         .to(args.app_address)
@@ -200,6 +192,72 @@ pub async fn originate(signer: &PrivateKeySigner, args: OriginateArgs) -> Result
         ));
     }
     Ok(receipt.transaction_hash)
+}
+
+/// The `callAndSend` parameters for an express gateway transfer with no swap:
+/// what is pulled is what is sent, so the minimum output equals the input, and
+/// `gasValue` must equal the native value the transaction carries.
+fn express_call_params(
+    args: &OriginateArgs,
+    sender: Address,
+    token: Address,
+    symbol: String,
+    deadline: u64,
+    action_nonce: FixedBytes<32>,
+) -> CallAndSendParams {
+    CallAndSendParams {
+        kind: SEND_KIND_GATEWAY_TOKEN,
+        intakeMode: INTAKE_MODE_APPROVAL,
+        inputAmount: args.amount,
+        minOutputAmount: args.amount,
+        gasValue: args.gas_value_wei,
+        deadline,
+        actionNonce: action_nonce,
+        permit: PermitTransferFrom {
+            permitted: TokenPermissions {
+                token,
+                amount: args.amount,
+            },
+            nonce: U256::ZERO,
+            deadline: U256::ZERO,
+        },
+        signature: Bytes::new(),
+        sourcePayload: Bytes::new(),
+        interchainSend: InterchainSendParams {
+            tokenId: FixedBytes::<32>::ZERO,
+            destinationChain: String::new(),
+            destinationAddress: Bytes::new(),
+            destinationPayload: Bytes::new(),
+        },
+        gatewaySend: GatewaySendParams {
+            tokenSymbol: symbol,
+            destinationChain: args.destination_chain.clone(),
+            destinationContractAddress: args.app_address.to_string(),
+            gasRefundRecipient: sender,
+            // Routes gas through payNativeGasForExpressCallWithToken, which is
+            // what marks the call as express-eligible for the service.
+            enableExpress: true,
+            // AxelarApp's destination envelope: the recipient, a fallback
+            // holder for a failed delivery, and an optional destination-side
+            // multicall (empty here, so the tokens go straight to `recipient`).
+            destinationPayload: encode_delivery_envelope(args.recipient, sender),
+        },
+        sameChainSend: SameChainSendParams {
+            outputToken: Address::ZERO,
+            recipient: Address::ZERO,
+        },
+    }
+}
+
+/// Latest `block.timestamp` at which AxelarApp still accepts the call.
+fn action_deadline() -> Result<u64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    Ok((now + ACTION_DEADLINE).as_secs())
+}
+
+/// A fresh nonce, so every run commits to a distinct action id.
+fn random_action_nonce() -> FixedBytes<32> {
+    FixedBytes::from(rand::random::<[u8; 32]>())
 }
 
 /// `abi.encode(recipient, leftoverRecipient, destinationPayload)` - the
@@ -376,4 +434,73 @@ pub async fn originate_from_config(
     )
     .await?;
     Ok(format!("{hash:#x}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy::primitives::{Address, Bytes, FixedBytes, U256, address};
+    use alloy::sol_types::SolCall;
+
+    use super::{
+        IAxelarApp, INTAKE_MODE_APPROVAL, OriginateArgs, SEND_KIND_GATEWAY_TOKEN,
+        encode_delivery_envelope, express_call_params,
+    };
+
+    #[test]
+    fn call_and_send_matches_the_deployed_quote_aware_selector() {
+        // The selector the upgraded AxelarApp implementations dispatch on
+        // avalanche, ethereum and fuji. The pre-upgrade layout was 0x9a985d99.
+        assert_eq!(
+            IAxelarApp::callAndSendCall::SELECTOR,
+            [0x71, 0x79, 0x5e, 0x0a]
+        );
+    }
+
+    #[test]
+    fn express_params_send_exactly_the_input_and_pay_the_attached_gas() {
+        let app = address!("0x77Accd23cC3Ccc5E36a543CEdcD03764BF6AD401");
+        let sender = address!("0x16A4E49030E2D07D1D58590533651b761841f316");
+        let recipient = address!("0x00000000000000000000000000000000000000aa");
+        let token = address!("0x00000000000000000000000000000000000000bb");
+        let args = OriginateArgs {
+            source_rpc_urls: Vec::new(),
+            source_gateway: Address::ZERO,
+            app_address: app,
+            destination_chain: "base".to_string(),
+            symbols: Vec::new(),
+            amount: U256::from(1_000_000u64),
+            recipient,
+            gas_value_wei: U256::from(42u64),
+        };
+        let nonce = FixedBytes::<32>::repeat_byte(7);
+
+        let params = express_call_params(&args, sender, token, "axlUSDC".to_string(), 99, nonce);
+
+        assert_eq!(params.kind, SEND_KIND_GATEWAY_TOKEN);
+        assert_eq!(params.intakeMode, INTAKE_MODE_APPROVAL);
+        assert_eq!(params.inputAmount, args.amount);
+        assert_eq!(params.minOutputAmount, args.amount);
+        assert_eq!(params.permit.permitted.token, token);
+        assert_eq!(params.permit.permitted.amount, args.amount);
+        // AxelarApp requires msg.value == gasValue on approval intake, and
+        // `originate` attaches exactly `gas_value_wei`.
+        assert_eq!(params.gasValue, args.gas_value_wei);
+        assert_eq!(params.deadline, 99);
+        assert_eq!(params.actionNonce, nonce);
+        assert!(params.sourcePayload.is_empty());
+
+        let gateway = &params.gatewaySend;
+        assert_eq!(gateway.tokenSymbol, "axlUSDC");
+        assert_eq!(gateway.destinationChain, "base");
+        assert_eq!(gateway.destinationContractAddress, app.to_string());
+        assert_eq!(gateway.gasRefundRecipient, sender);
+        assert!(gateway.enableExpress);
+        assert_eq!(
+            gateway.destinationPayload,
+            encode_delivery_envelope(recipient, sender)
+        );
+
+        assert_eq!(params.interchainSend.destinationPayload, Bytes::new());
+        assert_eq!(params.sameChainSend.recipient, Address::ZERO);
+    }
 }
