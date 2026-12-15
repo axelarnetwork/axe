@@ -11,7 +11,7 @@ use std::time::Duration;
 
 /// Total per-request deadline. Generous for every JSON-RPC/REST call axe
 /// makes - retries and endpoint fallback layer on top of this at call sites.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Bound on TCP+TLS establishment, so a black-holed endpoint fails fast
 /// instead of consuming the whole request deadline.

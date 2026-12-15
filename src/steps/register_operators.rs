@@ -12,7 +12,7 @@ pub async fn run(ctx: &DeployContext, private_key: &str) -> Result<()> {
     let signer: PrivateKeySigner = private_key.parse()?;
     let provider = ProviderBuilder::new()
         .wallet(signer)
-        .connect_http(ctx.rpc_url.parse()?);
+        .connect_reqwest(crate::http::client().clone(), ctx.rpc_url.parse()?);
 
     let operators_addr =
         read_contract_address(&ctx.target_json, &ctx.axelar_id, ChainContract::Operators).await?;

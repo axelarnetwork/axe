@@ -284,7 +284,8 @@ async fn fetch_tx(
             let name = chain.name.clone();
             async move {
                 let Ok(url) = rpc.parse() else { return None };
-                let provider = ProviderBuilder::new().connect_http(url);
+                let provider =
+                    ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), url);
                 let result = tokio::time::timeout(Duration::from_secs(15), async {
                     let tx = match provider.get_transaction_by_hash(tx_hash).await {
                         Ok(Some(tx)) => tx,

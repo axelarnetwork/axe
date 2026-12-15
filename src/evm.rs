@@ -120,7 +120,10 @@ impl EvmEndpoints {
             .iter()
             .map(|url| {
                 Ok(ProviderBuilder::new()
-                    .connect_client(RpcClient::new(Http::new(url.parse()?), false))
+                    .connect_client(RpcClient::new(
+                        Http::with_client(crate::http::client().clone(), url.parse()?),
+                        false,
+                    ))
                     .erased())
             })
             .collect::<Result<_>>()?;
@@ -234,9 +237,13 @@ impl EvmEndpoints {
                 let signer = signer.clone();
                 let tx = tx.clone();
                 async move {
-                    let provider = ProviderBuilder::new()
-                        .wallet(signer)
-                        .connect_client(RpcClient::new(Http::new(url.parse()?), false));
+                    let provider =
+                        ProviderBuilder::new()
+                            .wallet(signer)
+                            .connect_client(RpcClient::new(
+                                Http::with_client(crate::http::client().clone(), url.parse()?),
+                                false,
+                            ));
                     match provider.fill(tx).await? {
                         SendableTx::Envelope(envelope) => Ok(envelope),
                         SendableTx::Builder(_) => Err(eyre::eyre!(
@@ -1242,7 +1249,9 @@ mod tests {
     use alloy::primitives::Address;
     use alloy::providers::{Provider as _, ProviderBuilder};
     use alloy::rpc::{client::RpcClient, types::TransactionRequest};
+    use alloy::signers::local::PrivateKeySigner;
     use alloy::transports::mock::Asserter;
+    use tokio::io::AsyncReadExt;
 
     use super::{
         AVALANCHE_FUJI_CHAIN_ID, EvmEndpoints, SEND_ROUNDS, TxHash, UnconfirmedBroadcast,
@@ -1471,5 +1480,98 @@ mod tests {
         let single =
             super::EvmEndpoints::connect(&["http://only.invalid".to_string()]).expect("pool");
         assert_eq!(single.rotated(3).urls(), ["http://only.invalid"]);
+    }
+
+    #[tokio::test]
+    async fn evm_endpoints_use_shared_http_client() {
+        let (url, task) = crate::http::tests::serve(vec![crate::http::tests::response(
+            "200 OK",
+            r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#,
+        )])
+        .await;
+        let endpoints = super::EvmEndpoints::connect(&[url.to_string()]).expect("pool");
+        let chain_id = endpoints.primary().get_chain_id().await.expect("chain id");
+        assert_eq!(chain_id, 1);
+
+        let requests = task.await.expect("mock server");
+        let expected_ua = concat!("user-agent: axe/", env!("CARGO_PKG_VERSION"));
+        assert!(
+            requests[0].to_ascii_lowercase().contains(expected_ua),
+            "expected shared client User-Agent `{expected_ua}` in request:\n{}",
+            requests[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn evm_endpoints_timeout_stalled_rpc() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let (got_request_tx, got_request_rx) = tokio::sync::oneshot::channel();
+        let _server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = got_request_tx.send(());
+                // Keep the socket open without writing a response.
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let endpoints = super::EvmEndpoints::connect(&[url]).expect("pool");
+        let provider = endpoints.primary().clone();
+        let call = tokio::spawn(async move { provider.get_chain_id().await });
+
+        // Wait in real time until the TCP handshake and HTTP request have
+        // completed so pausing the clock cannot trip `connect_timeout`.
+        got_request_rx.await.expect("server should receive request");
+        tokio::time::pause();
+
+        let timed = tokio::time::timeout(std::time::Duration::from_secs(60), call).await;
+        let err = timed
+            .expect("RPC call should time out via shared HTTP client instead of hanging")
+            .expect("rpc task should not panic")
+            .expect_err("stalled RPC must fail");
+        let debug = format!("{err:?}").to_lowercase();
+        assert!(
+            debug.contains("timedout") || debug.contains("timed out"),
+            "expected timeout error, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fill_and_sign_uses_shared_http_client() {
+        let (url, task) = crate::http::tests::serve(vec![crate::http::tests::response(
+            "200 OK",
+            r#"{"jsonrpc":"2.0","id":1,"result":"0x5"}"#,
+        )])
+        .await;
+        let endpoints = super::EvmEndpoints::connect(&[url.to_string()]).expect("pool");
+        let signer = PrivateKeySigner::random();
+        // Pre-populate every field except `nonce` so `provider.fill` issues
+        // exactly one `eth_getTransactionCount` RPC call.
+        let tx = TransactionRequest {
+            chain_id: Some(1),
+            gas: Some(21_000),
+            max_fee_per_gas: Some(1),
+            max_priority_fee_per_gas: Some(1),
+            ..Default::default()
+        }
+        .from(signer.address())
+        .to(signer.address());
+
+        endpoints
+            .fill_and_sign_once(&signer, tx)
+            .await
+            .expect("fill and sign");
+
+        let requests = task.await.expect("mock server");
+        let expected_ua = concat!("user-agent: axe/", env!("CARGO_PKG_VERSION"));
+        assert!(
+            requests[0].to_ascii_lowercase().contains(expected_ua),
+            "expected shared client User-Agent `{expected_ua}` in fill request:\n{}",
+            requests[0]
+        );
     }
 }

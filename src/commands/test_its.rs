@@ -401,7 +401,7 @@ pub async fn run(axelar_id: Option<String>) -> Result<()> {
     let deployer_address = signer.address();
     let provider = ProviderBuilder::new()
         .wallet(signer)
-        .connect_http(rpc_url.parse()?);
+        .connect_reqwest(crate::http::client().clone(), rpc_url.parse()?);
 
     preflight::check_deployer_balance(&rpc_url, deployer_address, &target_json, &axelar_id).await?;
 
@@ -470,7 +470,8 @@ pub async fn run(axelar_id: Option<String>) -> Result<()> {
 
     let relay = prepare_legacy_relay(&cfg, &state.mnemonic, &axelar_id)?;
     relay_legacy_deployment(&axelar_id, &deployment.message, &relay).await?;
-    let dest_provider = ProviderBuilder::new().connect_http(dest_rpc.parse()?);
+    let dest_provider =
+        ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), dest_rpc.parse()?);
     let destination_token =
         poll_for_remote_token_deploy(&dest_provider, dest_its_addr, deployment.token_id).await?;
     run_legacy_transfer(LegacyTransferRequest {
@@ -1081,7 +1082,10 @@ pub async fn run_config(args: ConfigArgs) -> Result<()> {
         prepare_config_signers(&cfg, &route, mnemonic_override, evm_private_key_override).await?;
     let dst_provider = ProviderBuilder::new()
         .wallet(signers.evm.clone())
-        .connect_http(route.destination_rpc.parse()?);
+        .connect_reqwest(
+            crate::http::client().clone(),
+            route.destination_rpc.parse()?,
+        );
     print_config_route_contracts(&route);
 
     let Some((token_id, destination_token)) = run_config_phase_a(ConfigPhaseARequest {

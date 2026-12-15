@@ -221,7 +221,7 @@ mod tests {
         let edge = rpc::serve(rpc::Route::Consensus, false, false).await;
         let provider = ProviderBuilder::new()
             .disable_recommended_fillers()
-            .connect_http(edge.url.parse().unwrap());
+            .connect_reqwest(crate::http::client().clone(), edge.url.parse().unwrap());
         let time = chrono::DateTime::parse_from_rfc3339("2026-09-29T16:03:24Z").unwrap();
         assert_eq!(first_block_at(&provider, time).await.unwrap(), 1);
         let requests = edge.finish().await;

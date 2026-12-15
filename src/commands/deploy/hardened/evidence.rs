@@ -99,7 +99,8 @@ pub async fn capture(ctx: &DeployContext) -> Result<()> {
 }
 
 async fn observe(ctx: &DeployContext, name: &str, address: Address) -> Result<ContractEvidence> {
-    let provider = ProviderBuilder::new().connect_http(ctx.rpc_url.parse()?);
+    let provider =
+        ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), ctx.rpc_url.parse()?);
     let code = provider.get_code_at(address).await?;
     eyre::ensure!(!code.is_empty(), "{name} has no code at {address}");
     let contract = ManagedContract::new(address, &provider);

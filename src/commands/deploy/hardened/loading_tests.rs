@@ -76,8 +76,10 @@ fn cosmos_fee_recovery_requires_an_action_and_cannot_mix_with_retry() {
 
 #[tokio::test]
 async fn deployment_sender_requires_a_session_before_contacting_the_rpc() {
-    let provider = alloy::providers::ProviderBuilder::new()
-        .connect_http("http://127.0.0.1:1".parse().unwrap());
+    let provider = alloy::providers::ProviderBuilder::new().connect_reqwest(
+        crate::http::client().clone(),
+        "http://127.0.0.1:1".parse().unwrap(),
+    );
     let error = super::evm::send(
         &provider,
         alloy::rpc::types::TransactionRequest::default(),

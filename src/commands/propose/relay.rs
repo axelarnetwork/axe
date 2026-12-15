@@ -69,9 +69,10 @@ pub async fn relay(
         || {
             let signer = load_evm_signer()?;
             let relayer = signer.address();
-            let provider = ProviderBuilder::new()
-                .wallet(signer)
-                .connect_http(cfg.edge_rpc.parse().wrap_err("invalid edge rpc url")?);
+            let provider = ProviderBuilder::new().wallet(signer).connect_reqwest(
+                crate::http::client().clone(),
+                cfg.edge_rpc.parse().wrap_err("invalid edge rpc url")?,
+            );
             Ok((provider, relayer))
         },
         Approval::Prompt,
@@ -92,7 +93,8 @@ async fn relay_with_provider<P: Provider>(
     let payload_hash = keccak256(&plan.payload);
     let msg = find_governance_message(cfg, payload_hash, execution_time).await?;
     ui::kv("message_id", &msg.message_id);
-    let read_provider = ProviderBuilder::new().connect_http(cfg.edge_rpc.parse()?);
+    let read_provider = ProviderBuilder::new()
+        .connect_reqwest(crate::http::client().clone(), cfg.edge_rpc.parse()?);
     let delivered = match cfg.route() {
         EdgeRoute::Amplifier => {
             deliver_amplifier(
@@ -578,8 +580,10 @@ fn env_signer() -> Option<PrivateKeySigner> {
 pub async fn preflight_relayer(cfg: &ResolvedConfig) -> Result<()> {
     let signer = load_evm_signer()?;
     let relayer = signer.address();
-    let provider =
-        ProviderBuilder::new().connect_http(cfg.edge_rpc.parse().wrap_err("invalid edge rpc url")?);
+    let provider = ProviderBuilder::new().connect_reqwest(
+        crate::http::client().clone(),
+        cfg.edge_rpc.parse().wrap_err("invalid edge rpc url")?,
+    );
     ensure_funded(&provider, relayer).await?;
     ui::kv(
         "relay preflight",

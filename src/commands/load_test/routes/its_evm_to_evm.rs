@@ -33,6 +33,7 @@ use crate::config::AxelarChainContract;
 use crate::config::ChainContract;
 use crate::config::ChainsConfig;
 use crate::evm::{EvmEndpoints, InterchainTokenService, deterministic_view_failure};
+use crate::http;
 use crate::retry::{retry_all, retry_with_fallback, retry_with_fallback_all};
 use crate::ui;
 use alloy::{
@@ -343,7 +344,8 @@ async fn destination_has_token_manager(
         .ok_or_else(|| eyre!("destination chain '{dest}' not found in config"))?
         .contract_address(ChainContract::InterchainTokenService, dest)?
         .parse()?;
-    let destination = ProviderBuilder::new().connect_http(destination_rpc.parse()?);
+    let destination =
+        ProviderBuilder::new().connect_reqwest(http::client().clone(), destination_rpc.parse()?);
     let its = InterchainTokenService::new(dest_its, &destination);
     let manager = retry_all("destination token manager address", || async {
         its.tokenManagerAddress(token_id).call().await

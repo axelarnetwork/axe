@@ -13,7 +13,7 @@ pub async fn run(ctx: &DeployContext, step: &Step, private_key: &str) -> Result<
     let signer: PrivateKeySigner = private_key.parse()?;
     let provider = ProviderBuilder::new()
         .wallet(signer)
-        .connect_http(ctx.rpc_url.parse()?);
+        .connect_reqwest(crate::http::client().clone(), ctx.rpc_url.parse()?);
 
     let (contract_name, new_owner) = match &step.kind {
         StepKind::TransferOwnership {

@@ -20,7 +20,8 @@ pub async fn check_evm_balances(
         return Ok(());
     }
 
-    let provider = ProviderBuilder::new().connect_http(rpc_url.parse()?);
+    let provider =
+        ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), rpc_url.parse()?);
 
     let mut underfunded: Vec<(&str, Address, f64)> = Vec::new();
 

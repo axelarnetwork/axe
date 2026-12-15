@@ -652,7 +652,8 @@ async fn probe_axe_evm(rpc_url: &str, token_addr: &str, decimals: u32) -> Result
     let token: Address = token_addr
         .parse()
         .wrap_err("contracts.AXE.address is not a valid EVM address")?;
-    let provider = ProviderBuilder::new().connect_http(rpc_url.parse()?);
+    let provider =
+        ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), rpc_url.parse()?);
     let erc20 = crate::evm::ERC20::new(token, &provider);
     let raw = crate::retry::retry_all("probe_axe_evm.balanceOf", || async {
         erc20.balanceOf(addr).call().await
@@ -781,7 +782,8 @@ async fn probe_evm(rpc_url: &str) -> Result<(String, f64)> {
         .parse()
         .wrap_err("EVM_PRIVATE_KEY is not a valid hex private key")?;
     let addr: Address = signer.address();
-    let provider = ProviderBuilder::new().connect_http(rpc_url.parse()?);
+    let provider =
+        ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), rpc_url.parse()?);
     // Wrap with retry: any transient RPC error means the preflight fails
     // and the whole cron run is skipped, even though wallets are funded.
     let wei = crate::retry::retry_all("probe_evm.get_balance", || async {

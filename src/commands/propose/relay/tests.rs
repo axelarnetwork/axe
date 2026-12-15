@@ -82,7 +82,7 @@ async fn resume_on(
                 // No signer or environment keys. Record real RPC requests against the local fixture.
                 let provider = ProviderBuilder::new()
                     .disable_recommended_fillers()
-                    .connect_http(edge.url.parse().unwrap());
+                    .connect_reqwest(crate::http::client().clone(), edge.url.parse().unwrap());
                 Ok((provider, operator))
             },
             Approval::Automatic,

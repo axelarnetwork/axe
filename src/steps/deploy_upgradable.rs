@@ -101,7 +101,7 @@ pub async fn run(
     let deployer_addr = signer.address();
     let provider = ProviderBuilder::new()
         .wallet(signer)
-        .connect_http(ctx.rpc_url.parse()?);
+        .connect_reqwest(crate::http::client().clone(), ctx.rpc_url.parse()?);
 
     // Read the gas collector address (= Operators contract)
     let gas_collector =

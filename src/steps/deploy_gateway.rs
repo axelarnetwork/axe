@@ -117,7 +117,7 @@ pub async fn run(
     let deployer_addr = signer.address();
     let provider = ProviderBuilder::new()
         .wallet(signer)
-        .connect_http(ctx.rpc_url.parse()?);
+        .connect_reqwest(crate::http::client().clone(), ctx.rpc_url.parse()?);
 
     let domain_separator = compute_domain_separator(&ctx.target_json, &ctx.axelar_id).await?;
     let deployment_nonce = crate::commands::deploy::hardened::verification::gateway_nonce(

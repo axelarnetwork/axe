@@ -16,6 +16,7 @@ use super::metrics::{AmplifierTiming, PeakThroughput, TxMetrics, VerificationRep
 use crate::config::{AxelarChainContract, AxelarGlobalContract, ChainsConfig};
 use crate::cosmos::read_axelar_rpc;
 use crate::evm::AxelarAmplifierGateway;
+use crate::http;
 use crate::stellar::StellarClient;
 use crate::sui::{SuiClient, read_sui_gateway_pkg};
 use crate::types::Network;
@@ -680,7 +681,8 @@ pub async fn verify_onchain_evm_streaming(
         cosm_gateway,
     } = load_gmp_axelar_config(config, source_chain, destination_chain).await?;
 
-    let provider = ProviderBuilder::new().connect_http(evm_rpc_url.parse()?);
+    let provider =
+        ProviderBuilder::new().connect_reqwest(http::client().clone(), evm_rpc_url.parse()?);
     let gw_contract = AxelarAmplifierGateway::new(gateway_addr, &provider);
 
     let checker = EvmDestinationVerifier::Amplifier {
@@ -757,7 +759,8 @@ pub async fn verify_onchain_evm_legacy_streaming(
         String::new()
     };
 
-    let provider = ProviderBuilder::new().connect_http(evm_rpc_url.parse()?);
+    let provider =
+        ProviderBuilder::new().connect_reqwest(http::client().clone(), evm_rpc_url.parse()?);
     let gw_contract = AxelarAmplifierGateway::new(gateway_addr, &provider);
     let from_block = provider
         .get_block_number()
@@ -1663,7 +1666,8 @@ pub async fn verify_onchain_evm_its(
 
     let rpc = read_axelar_rpc(config).await?;
 
-    let provider = ProviderBuilder::new().connect_http(evm_rpc_url.parse()?);
+    let provider =
+        ProviderBuilder::new().connect_reqwest(http::client().clone(), evm_rpc_url.parse()?);
     let gw_contract = AxelarAmplifierGateway::new(evm_gateway_addr, &provider);
 
     // A legacy (consensus) destination has no Cosmos Gateway: skip the `routed`
@@ -1748,7 +1752,8 @@ pub async fn verify_onchain_evm_its_streaming(
 
     let rpc = read_axelar_rpc(config).await?;
 
-    let provider = ProviderBuilder::new().connect_http(evm_rpc_url.parse()?);
+    let provider =
+        ProviderBuilder::new().connect_reqwest(http::client().clone(), evm_rpc_url.parse()?);
     let gw_contract = AxelarAmplifierGateway::new(evm_gateway_addr, &provider);
 
     let (dest, cosm_gateway_dest) = its_evm_dest(&cfg, destination_chain, &provider).await?;

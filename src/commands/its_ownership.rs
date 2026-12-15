@@ -434,7 +434,8 @@ async fn probe_evm(entry: &ItsEntry) -> Result<OwnershipProbe> {
         .ok_or_else(|| eyre::eyre!("no RPC URL in config"))?;
     let its_address = Address::from_str(&entry.address)
         .wrap_err_with(|| format!("invalid EVM ITS address '{}'", entry.address))?;
-    let provider = ProviderBuilder::new().connect_http(
+    let provider = ProviderBuilder::new().connect_reqwest(
+        crate::http::client().clone(),
         rpc_url
             .parse()
             .wrap_err_with(|| format!("invalid RPC URL '{rpc_url}'"))?,

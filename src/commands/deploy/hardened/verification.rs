@@ -71,7 +71,8 @@ pub(super) fn validate_gateway_prediction(
 }
 
 pub async fn gateway(ctx: &DeployContext) -> Result<()> {
-    let provider = ProviderBuilder::new().connect_http(ctx.rpc_url.parse()?);
+    let provider =
+        ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), ctx.rpc_url.parse()?);
     let address =
         read_contract_address_by_name(&ctx.target_json, &ctx.axelar_id, "AxelarGateway").await?;
     eyre::ensure!(
@@ -149,7 +150,8 @@ pub async fn gateway(ctx: &DeployContext) -> Result<()> {
 pub async fn completed(ctx: &DeployContext) -> Result<()> {
     gateway(ctx).await?;
     let plan = session::current()?.plan.clone();
-    let provider = ProviderBuilder::new().connect_http(ctx.rpc_url.parse()?);
+    let provider =
+        ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), ctx.rpc_url.parse()?);
     for (name, owner) in [
         ("AxelarGateway", plan.gateway_owner),
         ("Operators", plan.operators_owner),

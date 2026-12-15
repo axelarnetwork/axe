@@ -46,7 +46,8 @@ fn approval(approved: bool) -> Option<Value> {
 #[tokio::test]
 async fn stale_false_reads_eventually_succeed_without_resubmitting() {
     let (url, server) = serve(vec![approval(false), approval(false), approval(true)]).await;
-    let provider = ProviderBuilder::new().connect_http(url.parse().unwrap());
+    let provider =
+        ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), url.parse().unwrap());
     wait_with_timeout(
         &request(&provider),
         &receipt(true),
@@ -70,7 +71,8 @@ async fn temporary_rpc_error_is_retried() {
         approval(true),
     ])
     .await;
-    let provider = ProviderBuilder::new().connect_http(url.parse().unwrap());
+    let provider =
+        ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), url.parse().unwrap());
     wait_with_timeout(
         &request(&provider),
         &receipt(true),
@@ -85,7 +87,8 @@ async fn temporary_rpc_error_is_retried() {
 #[tokio::test]
 async fn missing_approval_has_a_deadline_and_retains_transaction_evidence() {
     let (url, server) = serve(vec![approval(false)]).await;
-    let provider = ProviderBuilder::new().connect_http(url.parse().unwrap());
+    let provider =
+        ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), url.parse().unwrap());
     let receipt = receipt(true);
     let error = wait_with_timeout(
         &request(&provider),
@@ -106,7 +109,8 @@ async fn missing_approval_has_a_deadline_and_retains_transaction_evidence() {
 #[tokio::test]
 async fn reverted_proof_fails_before_any_rpc_read() {
     let (url, server) = serve(vec![]).await;
-    let provider = ProviderBuilder::new().connect_http(url.parse().unwrap());
+    let provider =
+        ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), url.parse().unwrap());
     let error = wait_with_timeout(
         &request(&provider),
         &receipt(false),

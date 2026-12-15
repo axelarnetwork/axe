@@ -31,7 +31,8 @@ pub async fn print_untrusted_chain_remediation<P: Provider>(
         .await
         .ok();
 
-    let dest_provider = ProviderBuilder::new().connect_http(dest_rpc.parse()?);
+    let dest_provider =
+        ProviderBuilder::new().connect_reqwest(crate::http::client().clone(), dest_rpc.parse()?);
     let dest_owner = Ownable::new(dest_its_addr, &dest_provider)
         .owner()
         .call()
