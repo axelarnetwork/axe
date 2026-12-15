@@ -176,7 +176,7 @@ jobs:
       XRPL_EVM_TESTNET_RPC:        ${{ secrets.XRPL_EVM_TESTNET_RPC }}
       XRPL_EVM_STAGENET_RPC:       ${{ secrets.XRPL_EVM_STAGENET_RPC }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/run-loadtest
         with:
           network: ${{ inputs.network }}

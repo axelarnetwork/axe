@@ -96,7 +96,7 @@ jobs:
       SUI_DEVNET_AMPLIFIER_RPC:       ${{ secrets.SUI_DEVNET_AMPLIFIER_RPC }}
       XRPL_EVM_DEVNET_AMPLIFIER_RPC:  ${{ secrets.XRPL_EVM_DEVNET_AMPLIFIER_RPC }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/run-loadtest
         with:
           network: devnet-amplifier
