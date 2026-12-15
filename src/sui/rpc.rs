@@ -5,11 +5,14 @@
 //! "JSON-RPC on public fullnodes has been deprecated"), so this talks the
 //! gRPC API (`sui.rpc.v2`) through Mysten's `sui-rpc` crate instead.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use eyre::{Result, eyre};
 use futures::StreamExt;
 use serde_json::{Value, json};
+use sui_rpc::client::HeadersInterceptor;
 use sui_rpc::field::{FieldMask, FieldMaskUtil};
 use sui_rpc::proto::sui::rpc::v2::owner::OwnerKind;
 use sui_rpc::proto::sui::rpc::v2::simulate_transaction_request::TransactionChecks;
@@ -20,6 +23,7 @@ use sui_rpc::proto::sui::rpc::v2::{
     UserSignature, filter,
 };
 use sui_sdk_types::{Address as SuiAddress, Digest, ObjectReference};
+use tonic::metadata::MetadataValue;
 use tonic::{Code, Status};
 
 use super::tx::{SubmittedTx, SuiEvent};
@@ -78,8 +82,53 @@ impl SuiRpcError {
     }
 }
 
+/// A configured Sui gRPC URL split into what the channel dials and how it
+/// authenticates. gRPC owns the request path (it carries the method name),
+/// so a path on the configured URL holds the provider token, sent as the
+/// `x-token` header QuikNode's Sui gRPC expects:
+/// `https://<name>.sui-mainnet.quiknode.pro:9000/<token>`.
+#[derive(Debug, PartialEq, Eq)]
+struct GrpcTarget {
+    /// Scheme, host and port. Never contains the token, so it is safe to log.
+    origin: String,
+    token: Option<String>,
+}
+
+impl GrpcTarget {
+    fn parse(url: &str) -> Self {
+        let url = url.trim().trim_end_matches('/');
+        let Some((scheme, rest)) = url.split_once("://") else {
+            return Self {
+                origin: url.to_string(),
+                token: None,
+            };
+        };
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        Self {
+            origin: format!("{scheme}://{authority}"),
+            token: Some(path.trim_matches('/'))
+                .filter(|token| !token.is_empty())
+                .map(str::to_string),
+        }
+    }
+
+    fn connect(&self) -> Result<sui_rpc::Client> {
+        let client = sui_rpc::Client::new(self.origin.as_str())
+            .map_err(|status| eyre!("{}", status.message()))?;
+        let Some(token) = &self.token else {
+            return Ok(client);
+        };
+        let token = MetadataValue::try_from(token.as_str())
+            .map_err(|_| eyre!("the URL token is not a valid header value"))?;
+        let mut headers = HeadersInterceptor::new();
+        headers.headers_mut().insert("x-token", token);
+        Ok(client.with_headers(headers))
+    }
+}
+
 #[derive(Clone)]
 struct Endpoint {
+    /// [`GrpcTarget::origin`], the form used in logs and errors.
     url: String,
     client: sui_rpc::Client,
 }
@@ -88,30 +137,48 @@ struct Endpoint {
 pub struct SuiClient {
     /// Configured endpoint first, then the public fallbacks.
     endpoints: Vec<Endpoint>,
+    /// The endpoint that answered last. Each call starts there, so a dead
+    /// endpoint costs one timeout per client instead of one per call.
+    preferred: Arc<AtomicUsize>,
 }
 
 impl SuiClient {
     pub fn new(rpc_url: &str) -> Self {
-        let primary = rpc_url.trim_end_matches('/').to_string();
-        let fallbacks = if primary.contains("mainnet") {
+        let primary = GrpcTarget::parse(rpc_url);
+        let fallbacks = if primary.origin.contains("mainnet") {
             MAINNET_FALLBACKS
         } else {
             TESTNET_FALLBACKS
         };
-        let endpoints = std::iter::once(primary.as_str())
-            .chain(fallbacks.iter().copied().filter(|u| *u != primary))
-            .filter_map(|url| match sui_rpc::Client::new(url) {
+        let fallbacks: Vec<GrpcTarget> = fallbacks
+            .iter()
+            .map(|url| GrpcTarget::parse(url))
+            .filter(|fallback| fallback.origin != primary.origin)
+            .collect();
+        let endpoints = std::iter::once(primary)
+            .chain(fallbacks)
+            .filter_map(|target| match target.connect() {
                 Ok(client) => Some(Endpoint {
-                    url: url.to_string(),
+                    url: target.origin,
                     client,
                 }),
                 Err(err) => {
-                    crate::ui::warn(&format!("Sui gRPC: skipping endpoint {url}: {err}"));
+                    crate::ui::warn(&format!(
+                        "Sui gRPC: skipping endpoint {}: {err}",
+                        target.origin
+                    ));
                     None
                 }
             })
             .collect();
-        Self { endpoints }
+        Self::from_endpoints(endpoints)
+    }
+
+    fn from_endpoints(endpoints: Vec<Endpoint>) -> Self {
+        Self {
+            endpoints,
+            preferred: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
     /// One pass over `[primary, ...fallbacks]`, retried up to
@@ -134,8 +201,9 @@ impl SuiClient {
         .map_err(eyre::Report::new)
     }
 
-    /// Single pass: try each endpoint in order, moving on to the next
-    /// whenever one fails; returns the last endpoint's error if all do.
+    /// Single pass: try each endpoint once, starting from the one that
+    /// answered last and moving on whenever one fails. Returns the last
+    /// endpoint's error if all do.
     async fn call_each_endpoint<T, F, Fut>(
         &self,
         method: &'static str,
@@ -145,10 +213,17 @@ impl SuiClient {
         F: Fn(sui_rpc::Client) -> Fut,
         Fut: Future<Output = std::result::Result<T, Status>>,
     {
+        let start = self.preferred.load(AtomicOrdering::Relaxed);
         let mut last_err = None;
-        for endpoint in &self.endpoints {
+        for index in rotation(start, self.endpoints.len()) {
+            let Some(endpoint) = self.endpoints.get(index) else {
+                continue;
+            };
             match op(endpoint.client.clone()).await {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    self.preferred.store(index, AtomicOrdering::Relaxed);
+                    return Ok(value);
+                }
                 Err(status) => {
                     last_err = Some(SuiRpcError::Rpc {
                         endpoint: endpoint.url.clone(),
@@ -582,11 +657,87 @@ fn object_ref_from_proto(object: &Object) -> Result<ObjectReference> {
     Ok(ObjectReference::new(id, object.version(), digest))
 }
 
+/// Endpoint indexes starting at `start` and wrapping around once.
+fn rotation(start: usize, len: usize) -> impl Iterator<Item = usize> {
+    (0..len).map(move |offset| (start + offset) % len)
+}
+
+/// Whether `url` on its own, without the public fallbacks, answers a cheap
+/// read within `timeout`.
+pub async fn endpoint_answers(url: &str, timeout: Duration) -> bool {
+    let Ok(mut client) = GrpcTarget::parse(url).connect() else {
+        return false;
+    };
+    let mut ledger = client.ledger_client();
+    let request = ledger.get_service_info(GetServiceInfoRequest::default());
+    matches!(tokio::time::timeout(timeout, request).await, Ok(Ok(_)))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::json;
 
-    use super::{Endpoint, MAINNET_FALLBACKS, SuiClient, TESTNET_FALLBACKS, event_matches};
+    use super::{
+        Endpoint, GrpcTarget, MAINNET_FALLBACKS, SuiClient, TESTNET_FALLBACKS, endpoint_answers,
+        event_matches, rotation,
+    };
+
+    #[test]
+    fn a_url_path_becomes_the_token_and_never_the_logged_origin() {
+        assert_eq!(
+            GrpcTarget::parse("https://name.sui-mainnet.quiknode.pro:9000/abc123/"),
+            GrpcTarget {
+                origin: "https://name.sui-mainnet.quiknode.pro:9000".to_owned(),
+                token: Some("abc123".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_url_without_a_path_carries_no_token() {
+        for url in [
+            "https://fullnode.mainnet.sui.io:443",
+            "https://fullnode.mainnet.sui.io:443/",
+        ] {
+            assert_eq!(
+                GrpcTarget::parse(url),
+                GrpcTarget {
+                    origin: "https://fullnode.mainnet.sui.io:443".to_owned(),
+                    token: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn calls_start_from_the_endpoint_that_answered_last() {
+        assert_eq!(rotation(0, 3).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(rotation(2, 3).collect::<Vec<_>>(), [2, 0, 1]);
+        assert_eq!(rotation(0, 0).count(), 0);
+    }
+
+    /// The private endpoints CI exports, each on its own. Run on demand with
+    /// `SUI_MAINNET_RPC=<url> cargo test -- --ignored configured_endpoints_answer`.
+    #[tokio::test]
+    #[ignore = "hits the configured private endpoints"]
+    async fn configured_endpoints_answer() {
+        let configured: Vec<(&str, String)> = ["SUI_MAINNET_RPC", "SUI_TESTNET_RPC"]
+            .into_iter()
+            .filter_map(|name| std::env::var(name).ok().map(|url| (name, url)))
+            .collect();
+        assert!(
+            !configured.is_empty(),
+            "set SUI_MAINNET_RPC or SUI_TESTNET_RPC"
+        );
+        for (name, url) in configured {
+            assert!(
+                endpoint_answers(&url, Duration::from_secs(10)).await,
+                "{name} did not answer"
+            );
+        }
+    }
 
     #[test]
     fn event_match_handles_both_event_shapes() {
@@ -615,12 +766,10 @@ mod tests {
                     continue;
                 }
             };
-            let client = SuiClient {
-                endpoints: vec![Endpoint {
-                    url: (*url).to_string(),
-                    client: grpc,
-                }],
-            };
+            let client = SuiClient::from_endpoints(vec![Endpoint {
+                url: (*url).to_string(),
+                client: grpc,
+            }]);
             if let Err(err) = client.get_chain_identifier().await {
                 dead.push(format!("{url}: {err}"));
             }
