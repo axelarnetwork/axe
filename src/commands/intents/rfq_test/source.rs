@@ -6,6 +6,7 @@ use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use alloy::sol_types::SolCall;
 use eyre::{Result, WrapErr, eyre};
+use xrpl_types::PaymentTransaction;
 
 use super::report::Output;
 use super::routes::Chain;
@@ -16,6 +17,10 @@ use crate::evm::{ERC20, EvmEndpoints, send_tx_confirmed};
 use crate::retry::retry_with_fallback_all;
 use crate::types::Network;
 use crate::ui;
+use crate::xrpl::{XrplClient, XrplWallet};
+
+/// The XRP Ledger's key in the chains config.
+const XRPL_CONFIG_KEY: &str = "xrpl";
 
 sol! {
     interface WrappedNative {
@@ -130,6 +135,41 @@ impl SourceChain {
         .to(token)
         .input(Bytes::from(WrappedNative::depositCall {}.abi_encode()).into())
         .value(amount)
+    }
+}
+
+/// The XRP Ledger, which the xrpl route sends from, through the chains
+/// config's RPC.
+pub struct XrplSource {
+    client: XrplClient,
+}
+
+impl XrplSource {
+    pub async fn connect(network: Network, config: Option<PathBuf>) -> Result<Self> {
+        let config_path = crate::config_source::resolve(network, config)
+            .await?
+            .into_path();
+        let config = ChainsConfig::load(&config_path).await?;
+        let rpc_url = config
+            .chain(XRPL_CONFIG_KEY)?
+            .rpc
+            .as_deref()
+            .ok_or_else(|| eyre!("the XRP Ledger has no RPC in the chains config"))?;
+        Ok(Self {
+            client: XrplClient::new(rpc_url),
+        })
+    }
+
+    /// Sign `payment` with `wallet` and submit it. Returns its hash once the
+    /// ledger accepts it, before validation.
+    pub async fn submit(&self, wallet: &XrplWallet, payment: PaymentTransaction) -> Result<String> {
+        self.client.submit_payment(wallet, payment).await
+    }
+
+    /// Whether the ledger validated the transaction as applied. An error
+    /// means no validation was seen in time.
+    pub async fn validated(&self, hash: &str) -> Result<bool> {
+        Ok(self.client.wait_for_validated(hash).await?.success)
     }
 }
 

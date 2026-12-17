@@ -334,6 +334,7 @@ pub enum ActionPayload {
     EvmTransaction(EvmTransactionPayload),
     SolanaInstructions(SolanaInstructionsPayload),
     DepositAddress(DepositAddressPayload),
+    XrplPayment(XrplPaymentPayload),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -365,6 +366,58 @@ pub struct DepositAddressPayload {
     pub address: String,
     pub amount: String,
     pub token: String,
+}
+
+/// An unsigned XRP Ledger payment, in the ledger's JSON form. A wallet may
+/// add only `Fee`, `Sequence`, `SigningPubKey` and `LastLedgerSequence`
+/// before signing it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct XrplPaymentPayload {
+    pub transaction: XrplPaymentTransaction,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct XrplPaymentTransaction {
+    pub transaction_type: XrplTransactionType,
+    pub account: String,
+    pub destination: String,
+    pub amount: XrplAmount,
+    pub flags: u32,
+    pub memos: Vec<XrplMemo>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum XrplTransactionType {
+    Payment,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum XrplAmount {
+    Drops(String),
+    Issued(XrplIssuedAmount),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct XrplIssuedAmount {
+    pub currency: String,
+    pub issuer: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct XrplMemo {
+    #[serde(rename = "Memo")]
+    pub memo: XrplMemoFields,
+}
+
+/// A memo's key and value, each as hex.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct XrplMemoFields {
+    pub memo_type: String,
+    pub memo_data: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

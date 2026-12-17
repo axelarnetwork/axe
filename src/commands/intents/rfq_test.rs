@@ -6,19 +6,22 @@ mod source;
 mod types;
 
 use std::future::Future;
+use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use alloy::primitives::{Address, TxHash};
 use alloy::rpc::types::TransactionRequest;
 use alloy::signers::local::PrivateKeySigner;
-use eyre::{Result, eyre};
+use eyre::{Result, WrapErr, bail, eyre};
 use futures::future::join_all;
+use tokio::sync::OnceCell;
 
-use self::checks::{check_delivery, checked_requests};
+use self::checks::{CheckedPayment, check_delivery, checked_payment, checked_requests};
 use self::poll::{PollEnd, watch_status};
 use self::report::{ActionTx, Output, RouteReport, RunSummary, UncertainSubmission};
-use self::routes::RoutePlan;
-use self::source::SourceChain;
+use self::routes::{Chain, Intake, RoutePlan, XrplDoor};
+use self::source::{SourceChain, XrplSource};
 use crate::commands::intents::client::RfqClient;
 use crate::commands::intents::execution::validate_quote_lifetime;
 use crate::commands::intents::execution_lock::ExecutionLock;
@@ -26,15 +29,50 @@ use crate::commands::intents::types::{
     ActionKind, Quote, QuoteOutcome, QuoteRequest, TimedQuote, TransferState, parse_amount,
 };
 use crate::evm::UnconfirmedBroadcast;
+use crate::types::Network;
 use crate::ui;
+use crate::xrpl::XrplWallet;
 
-pub use self::types::{RfqRoute, RfqSource, RfqTestArgs, Wallet};
+pub use self::types::{RfqRoute, RfqSource, RfqTestArgs, Wallet, XrplAccount};
 
 /// One route's plan and what checking it produced.
 struct RouteRun {
     plan: RoutePlan,
     report: RouteReport,
     started: Instant,
+}
+
+/// The chains the routes send from, each connected when the first route
+/// that sends from it does.
+struct Sources {
+    network: Network,
+    config: Option<PathBuf>,
+    evm: OnceCell<SourceChain>,
+    xrpl: OnceCell<XrplSource>,
+}
+
+impl Sources {
+    const fn new(network: Network, config: Option<PathBuf>) -> Self {
+        Self {
+            network,
+            config,
+            evm: OnceCell::const_new(),
+            xrpl: OnceCell::const_new(),
+        }
+    }
+
+    /// The EVM chain the EVM routes share.
+    async fn evm(&self, chain: Chain) -> Result<&SourceChain> {
+        self.evm
+            .get_or_try_init(|| SourceChain::connect(self.network, self.config.clone(), chain))
+            .await
+    }
+
+    async fn xrpl(&self) -> Result<&XrplSource> {
+        self.xrpl
+            .get_or_try_init(|| XrplSource::connect(self.network, self.config.clone()))
+            .await
+    }
 }
 
 /// A route whose transaction went out, to be watched.
@@ -96,13 +134,15 @@ fn plan_routes(args: &RfqTestArgs) -> Result<Vec<RouteRun>> {
         return Err(eyre!("--route {route} is given more than once"));
     }
     let sender = args.wallet.address();
+    let xrpl_sender = args.xrpl.as_ref().map(XrplAccount::account_id);
     args.routes
         .iter()
         .map(|&route| {
             let plan = RoutePlan::resolve(args.network, route, args.source)?;
-            let request = plan
-                .recipient(args.recipient, args.solana_recipient, sender)
-                .map(|recipient| plan.quote_request(plan.amount(args.amount), sender, recipient));
+            let request = plan.sender(sender, xrpl_sender).and_then(|from| {
+                plan.recipient(args.recipient, args.solana_recipient, sender)
+                    .map(|recipient| plan.quote_request(plan.amount(args.amount), from, recipient))
+            });
             let mut report = RouteReport::new(route, request.as_ref().ok().cloned());
             if let Err(error) = &request {
                 report.finish(Some(error), Duration::ZERO);
@@ -137,7 +177,14 @@ async fn quote_route(
     output: Output,
 ) -> Result<()> {
     let quote = request_quote(client, run, request, output).await?;
-    checked_requests(&quote, &run.plan, request, sender)?;
+    match run.plan.intake {
+        Intake::AxelarApp(app) => {
+            checked_requests(&quote, &run.plan, app, request, sender)?;
+        }
+        Intake::XrplDoor(door) => {
+            checked_payment(&quote, &run.plan, door, request)?;
+        }
+    }
     run.report.actions = Some(quote.actions);
     Ok(())
 }
@@ -152,17 +199,8 @@ async fn send_routes(
     output: Output,
 ) -> Vec<Option<Submitted>> {
     let mut submitted: Vec<Option<Submitted>> = runs.iter().map(|_| None).collect();
-    let Some(chain) = runs.first().map(|run| run.plan.from.chain) else {
-        return submitted;
-    };
-    let connected = async {
-        let lock = ExecutionLock::acquire(signer.address())?;
-        let source = SourceChain::connect(args.network, args.config.clone(), chain).await?;
-        Ok::<_, eyre::Report>((lock, source))
-    }
-    .await;
-    let (_lock, source) = match connected {
-        Ok(connected) => connected,
+    let _lock = match ExecutionLock::acquire(signer.address()) {
+        Ok(lock) => lock,
         Err(error) => {
             for run in runs.iter_mut().filter(|run| run.report.error.is_none()) {
                 run.report.finish(Some(&error), Duration::ZERO);
@@ -170,13 +208,24 @@ async fn send_routes(
             return submitted;
         }
     };
+    let sources = Sources::new(args.network, args.config.clone());
     for (run, slot) in runs.iter_mut().zip(&mut submitted) {
         let Some(request) = run.report.request.clone() else {
             continue;
         };
         output.announce_route(&run.plan, &request);
         run.started = Instant::now();
-        match send_route(client, &source, signer, run, &request, output).await {
+        let sent = send_route(
+            client,
+            &sources,
+            signer,
+            args.xrpl.as_ref(),
+            run,
+            &request,
+            output,
+        )
+        .await;
+        match sent {
             Ok(sent) => *slot = Some(sent),
             Err(error) => run.report.finish(Some(&error), run.started.elapsed()),
         }
@@ -184,10 +233,36 @@ async fn send_routes(
     submitted
 }
 
+/// Send the route's actions from the chain it starts on.
 async fn send_route(
+    client: &RfqClient,
+    sources: &Sources,
+    signer: &PrivateKeySigner,
+    xrpl: Option<&XrplAccount>,
+    run: &mut RouteRun,
+    request: &QuoteRequest,
+    output: Output,
+) -> Result<Submitted> {
+    match run.plan.intake {
+        Intake::AxelarApp(app) => {
+            let source = sources.evm(run.plan.from.chain).await?;
+            send_evm_route(client, source, signer, app, run, request, output).await
+        }
+        Intake::XrplDoor(door) => {
+            let Some(XrplAccount::Signer(wallet)) = xrpl else {
+                bail!("the xrpl route needs an XRPL key to send");
+            };
+            let source = sources.xrpl().await?;
+            send_xrpl_route(client, source, wallet, door, run, request, output).await
+        }
+    }
+}
+
+async fn send_evm_route(
     client: &RfqClient,
     source: &SourceChain,
     signer: &PrivateKeySigner,
+    app: Address,
     run: &mut RouteRun,
     request: &QuoteRequest,
     output: Output,
@@ -204,13 +279,82 @@ async fn send_route(
             .await?;
     }
     let quote = request_quote(client, run, request, output).await?;
-    let requests = checked_requests(&quote, &run.plan, request, signer.address())?;
+    let requests = checked_requests(&quote, &run.plan, app, request, signer.address())?;
     let send = |request, label: String| async move { source.send(signer, request, &label).await };
     let transaction_hashes = send_actions(send, &quote, requests, &mut run.report, output).await?;
     Ok(Submitted {
         quote,
         transaction_hashes,
     })
+}
+
+async fn send_xrpl_route(
+    client: &RfqClient,
+    source: &XrplSource,
+    wallet: &XrplWallet,
+    door: XrplDoor,
+    run: &mut RouteRun,
+    request: &QuoteRequest,
+    output: Output,
+) -> Result<Submitted> {
+    let quote = request_quote(client, run, request, output).await?;
+    let payment = checked_payment(&quote, &run.plan, door, request)?;
+    let transaction_hashes =
+        send_payment(source, wallet, &quote, payment, &mut run.report, output).await?;
+    Ok(Submitted {
+        quote,
+        transaction_hashes,
+    })
+}
+
+/// Submit the checked payment and wait for the ledger to validate it.
+/// Returns its hash, also when no validation was seen in time, since the
+/// transfer may still land.
+async fn send_payment(
+    source: &XrplSource,
+    wallet: &XrplWallet,
+    quote: &Quote,
+    payment: CheckedPayment,
+    report: &mut RouteReport,
+    output: Output,
+) -> Result<Vec<TxHash>> {
+    validate_quote_lifetime(quote)?;
+    let hash = source.submit(wallet, payment.transaction).await?;
+    output.kv(&format!("action {}", payment.action), &hash);
+    let validation = source.validated(&hash).await;
+    record_payment(validation, payment.action, hash, &quote.quote_id, report)
+}
+
+/// Record a submitted payment by what the ledger made of it. A validated one
+/// is sent, a failed one fails the route, and one not seen validated is
+/// uncertain but still watched.
+fn record_payment(
+    validation: Result<bool>,
+    action: String,
+    hash: String,
+    quote_id: &str,
+    report: &mut RouteReport,
+) -> Result<Vec<TxHash>> {
+    let transaction_hash = TxHash::from_str(&hash)
+        .wrap_err_with(|| format!("XRPL transaction hash {hash} is not 32 bytes of hex"))?;
+    match validation {
+        Ok(true) => report.transactions.push(ActionTx {
+            action,
+            tx_hash: hash,
+        }),
+        Ok(false) => return Err(eyre!("XRPL payment {hash} failed on the ledger")),
+        Err(error) => {
+            ui::warn(&format!(
+                "XRPL payment {hash} was not seen validated: watching quote {quote_id} anyway"
+            ));
+            report.uncertain_submission = Some(UncertainSubmission {
+                action,
+                tx_hashes: vec![hash],
+                error: ui::scrub_urls(&format!("{error:#}")),
+            });
+        }
+    }
+    Ok(vec![transaction_hash])
 }
 
 /// Send the checked actions in order. Returns the transaction's hashes: the
@@ -395,6 +539,7 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(2700);
     const SENDER: Address =
         alloy::primitives::address!("0x000000000000000000000000000000000000dEaD");
+    const XRPL_SENDER: &str = "rBvQuuMB6DRd13LMaAyVEWY7eBk71BjC7U";
 
     fn args(routes: Vec<RfqRoute>) -> RfqTestArgs {
         RfqTestArgs {
@@ -408,6 +553,7 @@ mod tests {
             rfq_url: None,
             config: None,
             wallet: Wallet::DryRun(SENDER),
+            xrpl: None,
             json: true,
         }
     }
@@ -588,6 +734,66 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("--solana-recipient"))
         );
+    }
+
+    #[test]
+    fn the_xrpl_route_quotes_for_the_xrpl_account_and_fails_alone_without_one() {
+        let runs = plan_routes(&args(vec![RfqRoute::Its, RfqRoute::Xrpl])).unwrap();
+        assert!(runs[0].report.error.is_none());
+        assert!(
+            runs[1]
+                .report
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("needs an XRPL key"))
+        );
+
+        let account = xrpl_types::AccountId::from_address(XRPL_SENDER).unwrap();
+        let mut with_account = args(vec![RfqRoute::Xrpl]);
+        with_account.xrpl = Some(XrplAccount::DryRun(account));
+        let runs = plan_routes(&with_account).unwrap();
+        let request = runs[0].report.request.as_ref().unwrap();
+        assert_eq!(request.sender, XRPL_SENDER);
+        assert_eq!(request.recipient, SENDER.to_string());
+    }
+
+    #[test]
+    fn a_validated_payment_is_sent_and_an_unseen_one_still_watched() {
+        let hash = "216827714EB127FA6167AC19D0A359B14C2770CDB408474E0280219D14DB81A9";
+        let watched = vec![hash.parse::<TxHash>().unwrap()];
+        let record = |validation, report: &mut RouteReport| {
+            record_payment(
+                validation,
+                "transfer".to_owned(),
+                hash.to_owned(),
+                "its_quote",
+                report,
+            )
+        };
+
+        let mut validated = report();
+        assert_eq!(record(Ok(true), &mut validated).unwrap(), watched);
+        assert_eq!(validated.transactions[0].tx_hash, hash);
+        assert!(validated.uncertain_submission.is_none());
+
+        let mut failed = report();
+        assert!(
+            record(Ok(false), &mut failed)
+                .unwrap_err()
+                .to_string()
+                .contains("failed on the ledger")
+        );
+        assert!(failed.transactions.is_empty());
+
+        let mut unseen = report();
+        assert_eq!(
+            record(Err(eyre!("not validated within 60s")), &mut unseen).unwrap(),
+            watched
+        );
+        assert!(unseen.transactions.is_empty());
+        let uncertain = unseen.uncertain_submission.unwrap();
+        assert_eq!(uncertain.tx_hashes, [hash]);
+        assert!(uncertain.error.contains("not validated"));
     }
 
     #[test]

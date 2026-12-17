@@ -788,7 +788,8 @@ pub enum TestCommands {
         #[arg(long = "route", value_enum, required = true, value_delimiter = ',')]
         routes: Vec<RfqRoute>,
 
-        /// Source chain. The destination is the other EVM chain, or Solana
+        /// Source chain. The destination is the other EVM chain, or Solana.
+        /// The xrpl route always starts on the XRP Ledger
         #[arg(long, value_enum, default_value_t)]
         source: RfqSource,
 
@@ -797,7 +798,8 @@ pub enum TestCommands {
         #[arg(long)]
         amount: Option<U256>,
 
-        /// Recipient on the EVM routes (default the sender)
+        /// Recipient on an EVM destination, XRPL EVM included (default the
+        /// EVM wallet)
         #[arg(long)]
         recipient: Option<Address>,
 
@@ -823,6 +825,15 @@ pub enum TestCommands {
         /// Quote for this address instead of the key's
         #[arg(long, requires = "dry_run")]
         sender: Option<Address>,
+
+        /// XRPL key for the xrpl route, a family seed or 32-byte hex.
+        /// Defaults to XRPL_PRIVATE_KEY
+        #[arg(long, env = "XRPL_PRIVATE_KEY", hide_env_values = true)]
+        xrpl_private_key: Option<String>,
+
+        /// Quote the xrpl route for this XRPL account instead of the key's
+        #[arg(long, requires = "dry_run", value_parser = crate::xrpl::parse_address)]
+        xrpl_sender: Option<xrpl_types::AccountId>,
 
         /// Quote and print the actions without sending anything
         #[arg(long)]
@@ -1768,6 +1779,48 @@ mod tests {
         };
         assert_eq!(source, RfqSource::Avalanche);
         assert_eq!(timeout_secs, 2_700);
+    }
+
+    #[test]
+    fn test_rfq_takes_an_xrpl_sender_only_for_a_dry_run() {
+        const XRPL_SENDER: &str = "rBvQuuMB6DRd13LMaAyVEWY7eBk71BjC7U";
+        let cli = Cli::try_parse_from([
+            "axe",
+            "test",
+            "rfq",
+            "--route",
+            "xrpl",
+            "--dry-run",
+            "--xrpl-sender",
+            XRPL_SENDER,
+        ])
+        .unwrap();
+        let Commands::Test {
+            subcommand:
+                TestCommands::Rfq {
+                    routes,
+                    xrpl_sender,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("expected test rfq");
+        };
+        assert_eq!(routes, [RfqRoute::Xrpl]);
+        assert_eq!(
+            xrpl_sender.map(|account| account.to_address()).as_deref(),
+            Some(XRPL_SENDER)
+        );
+
+        let rfq = ["axe", "test", "rfq", "--route", "xrpl"];
+        assert!(Cli::try_parse_from(rfq.iter().chain(&["--xrpl-sender", XRPL_SENDER])).is_err());
+        assert!(
+            Cli::try_parse_from(
+                rfq.iter()
+                    .chain(&["--dry-run", "--xrpl-sender", "rNotAnAccount"])
+            )
+            .is_err()
+        );
     }
 
     /// Env vars whose value is safe to render in `--help`. Everything else

@@ -57,10 +57,11 @@ same wallet at once, whatever started them.
 The RFQ API also quotes ITS and gateway transfers. `axe test rfq` checks those
 routes end to end. For each route in turn it requests an `EXACT_INPUT` quote,
 picks the first quote from the route's backend, checks it, and sends its
-actions on the source chain in order. It then polls `/rfq/v1/status` for all
-the transfers at once, every 15 seconds, until each one settles. Only `DONE`
-passes, and only when the status names the transaction this run sent and the
-route's destination asset, at no less than the quoted output. `FAILED`,
+actions on the source chain in order, or on the `xrpl` route signs and submits
+its XRP Ledger payment. It then polls `/rfq/v1/status` for all the transfers
+at once, every 15 seconds, until each one settles. Only `DONE` passes, and
+only when the status names the transaction this run sent and the route's
+destination asset, at no less than the quoted output. `FAILED`,
 `NOT_FOUND`, any refund state (`REFUND_PENDING`, `REFUND_INITIATED`,
 `REFUNDED`), a reverted action, a refused status request, or the timeout
 (45 minutes by default) fail that route at once. Any failed route fails the
@@ -71,6 +72,8 @@ polling still prints the summary.
 axe --network testnet test rfq --route its,native-wrap,gateway,solana --solana-recipient <address>
 axe --network testnet test rfq --route gateway --source sepolia
 axe --network testnet test rfq --route native-wrap --dry-run --sender <address>
+XRPL_PRIVATE_KEY=<seed> axe --network testnet test rfq --route xrpl
+axe --network testnet test rfq --route xrpl --dry-run --sender <address> --xrpl-sender <r-address>
 ```
 
 | Route | Source token | Destination | Accepted backends | Default amount |
@@ -79,6 +82,7 @@ axe --network testnet test rfq --route native-wrap --dry-run --sender <address>
 | `native-wrap` | native AVAX or ETH, wrapped on the source | the wrapped token on the other EVM chain | `its` | 1.1 x 10^14 |
 | `gateway` | gateway USDC (aUSDC on testnet, axlUSDC or Ethereum's USDC on mainnet) | the gateway USDC on the other EVM chain | `gateway`, `gateway-express` | 1 USDC |
 | `solana` | wrapped native | its Solana mint | `its` | 1.2 x 10^14 |
+| `xrpl` | XRP on the XRP Ledger | XRP on XRPL EVM | `its` | 1 XRP (10^6 drops) |
 
 `--route` takes several routes, repeated or comma-separated, each at most once.
 `--source` is `avalanche` (Fuji on testnet, the default) or `ethereum`
@@ -86,10 +90,11 @@ axe --network testnet test rfq --route native-wrap --dry-run --sender <address>
 AxelarApp addresses come from the network configs rfq-api resolves quotes
 against, for testnet and mainnet. Amounts are base units and differ per route,
 because rfq-api tells transfers of the same token apart by amount. `--amount`
-overrides it for a single route. Mainnet offers only `its` and `gateway`,
+overrides it for a single route. Mainnet refuses `native-wrap` and `solana`,
 because axelar-app lists WAVAX and WETH only on their origin chains, and `its`
-sends AI. A route the network doesn't offer stops the run before anything is
-quoted.
+sends AI there. A route the network doesn't offer stops the run before anything
+is quoted. The `xrpl` route ignores `--source`, and rfq-api quotes it only
+where XRPL sources are enabled (`RFQ_API_ENABLE_XRPL_SOURCE`).
 
 Before anything is signed, a quote must take exactly the requested input and
 deliver the route's destination token, and its actions must be an optional
@@ -97,33 +102,43 @@ approval of exactly that input to the AxelarApp followed by one AxelarApp
 transaction, all naming the wallet as sender. The transaction may carry no
 more value than the native deposit plus the quoted fee, and that fee is capped
 per source chain: 0.25 AVAX and 0.01 ETH on testnet, 1 AVAX and 0.01 ETH on
-mainnet. A quote too close to expiry is not sent.
+mainnet. On the `xrpl` route the quote's one action must instead be an XRPL
+payment from the XRPL account to the bridge's door account of exactly the
+requested drops, without flags, whose memos are an interchain transfer to the
+recipient on `xrpl-evm` with a relayer fee of at most 0.5 XRP and no payload. A
+quote too close to expiry is not sent.
 
-The key comes from `EVM_PRIVATE_KEY`, then `PRIVATE_KEY`, or `--private-key`.
+The key comes from `EVM_PRIVATE_KEY`, then `PRIVATE_KEY`, or `--private-key`,
+and every run that sends needs it, an `xrpl`-only one included.
 `--recipient` sets the EVM routes' recipient, the sender by default. The
-`solana` route needs `--solana-recipient`. A route that cannot form its
-request fails without stopping the others. When the wallet holds less of the
-wrapped native token than the amount, the testnet `its` and `solana` routes
-wrap the difference first with the token's `deposit()`; any other token route
-fails before its quote. The source RPC comes from the
-chains config, with the intent RPC overrides applied. The wallet lock is held
-only while the actions are sent. A transaction whose broadcasts run out
-without a receipt is recorded with every hash it broadcast, and its quote is
+`solana` route needs `--solana-recipient`. The `xrpl` route sends from the
+account of `XRPL_PRIVATE_KEY` or `--xrpl-private-key` (a secp256k1 family seed
+or 32-byte hex) to `--recipient` or the EVM wallet on XRPL EVM, through the
+chains config's `xrpl` RPC, and waits up to a minute for the ledger to validate
+the payment. A route that cannot form its request fails without stopping the
+others. When the wallet holds less of the wrapped native token than the
+amount, the testnet `its` and `solana` routes wrap the difference first with
+the token's `deposit()`; any other token route fails before its quote. The
+source RPC comes from the chains config, with the intent RPC overrides
+applied. The wallet lock is held only while the actions are sent. A
+transaction whose broadcasts run out without a receipt, or an XRPL payment not
+seen validated, is recorded with every hash it broadcast, and its quote is
 still watched.
 
 `--dry-run` quotes and checks every route the same way, then prints the
-actions without sending anything. It needs only `--sender` or a key. `--json`
-prints a summary object on stdout (per route: quote, backend, action
-transactions, any unconfirmed broadcast, last status, error) and moves
-progress to stderr.
+actions without sending anything. It needs only `--sender` or a key, and for
+the `xrpl` route `--xrpl-sender` or an XRPL key. `--json` prints a summary
+object on stdout (per route: quote, backend, action transactions, any
+unconfirmed broadcast, last status, error) and moves progress to stderr.
 
-The `Test RFQ routes` workflow runs all four routes on testnet every 6 hours,
-in one invocation and in the `intents-testnet` concurrency group because it
-shares the intents wallet. The solana route's recipient is the
+The `Test RFQ routes` workflow runs the four EVM routes on testnet every 6
+hours, in one invocation and in the `intents-testnet` concurrency group because
+it shares the intents wallet. The solana route's recipient is the
 `RFQ_E2E_SOLANA_RECIPIENT` repository variable. Mainnet runs only through a
 manual dispatch, which also picks the source chain and, optionally, the routes;
-by default it runs every route the network offers. The step summary lists each
-route with ✓ or ✗, and any failed route fails the run.
+by default it runs every EVM route the network offers. The step summary lists
+each route with ✓ or ✗, and any failed route fails the run. The workflow does
+not run the `xrpl` route.
 
 ## Through MCP
 
