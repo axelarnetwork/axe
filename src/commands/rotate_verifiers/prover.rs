@@ -92,6 +92,29 @@ pub(super) async fn start_rotation(
     Ok(session)
 }
 
+/// Wait for a relayer to finish the rotation: the pending set is gone and the
+/// current set changed. `None` when that did not happen in 10 minutes.
+pub(super) async fn wait_for_confirmation(
+    hub: &Hub,
+    target: &Target,
+    previous: &VerifierSet,
+) -> Result<Option<VerifierSet>> {
+    let spinner = ui::wait_spinner("Waiting for the relayer to rotate the gateway and confirm...");
+    for _ in 0..AMPLIFIER_POLL_ATTEMPTS_10MIN {
+        tokio::time::sleep(AMPLIFIER_POLL_INTERVAL).await;
+        if pending_set(hub, target).await?.is_some() {
+            continue;
+        }
+        let current = current_set(hub, target).await?;
+        if current != *previous {
+            spinner.finish_and_clear();
+            return Ok(Some(current));
+        }
+    }
+    spinner.finish_and_clear();
+    Ok(None)
+}
+
 /// The gateway calldata of a signing session, once the current set signed it.
 pub(super) async fn signed_rotation(hub: &Hub, target: &Target, session: &str) -> Result<String> {
     let proof = wait_for_proof(&hub.lcd, &target.prover, session).await?;

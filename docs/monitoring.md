@@ -52,36 +52,39 @@ URLs, owner type, query sources, and governance contract details.
 
 ```bash
 axe rotate-verifiers testnet arc-8 robinhood           # report only
-axe rotate-verifiers mainnet arc robinhood --apply     # send, each tx after y/N
+axe rotate-verifiers mainnet arc robinhood --apply     # start it, after a y/N
 ```
 
 Brings an amplifier EVM chain's signer set in line with the verifiers the
 ServiceRegistry counts as active for it. Without `--apply` it prints the
-current set and the verifiers a rotation would add or remove. With `--apply`
-it runs the four steps, chain by chain:
+current set and the verifiers a rotation would add or remove.
 
-1. `update_verifier_set` on the MultisigProver, signed by the prover admin
-   (`MULTISIG_PROVER_MNEMONIC`). The current signers then sign the rotation.
-2. The signed proof is sent to the chain's gateway (`EVM_PRIVATE_KEY`).
-3. `verify_verifier_set` on the VotingVerifier for that transaction's
-   `SignersRotated` event, then a wait for the poll.
-4. `confirm_verifier_set` on the prover.
+With `--apply` it sends `update_verifier_set` to the MultisigProver, signed by
+the prover admin (`MULTISIG_PROVER_MNEMONIC`), chain by chain. The current
+signers sign the rotation, and the network's relayer rotates the gateway,
+starts the verifier poll and confirms the new set on the prover. The command
+waits up to 10 minutes for that and prints the confirmed set.
 
 Before rotating, check that every added verifier votes and signs for the
 chain (`axe verifier-votes`): the new set signs every later proof, and a set
 that cannot reach its threshold stalls the chain.
 
-The gateway refuses a second rotation inside its minimum rotation delay
-unless its operator sends it.
+### Relaying by hand
 
-An interrupted run resumes from chain state, one chain at a time:
+Where no relayer completes the rotation, the command can do it, one chain at
+a time. It sends the signed proof to the chain's gateway (`EVM_PRIVATE_KEY`,
+after a y/N), sends `verify_verifier_set` to the VotingVerifier for that
+transaction's `SignersRotated` event, waits for the poll and sends
+`confirm_verifier_set` to the prover.
 
 ```bash
-# proof signed, gateway not rotated yet
+# the wait timed out: relay the session it printed
 axe rotate-verifiers mainnet arc --apply --session 44782
 # gateway rotated, prover not confirmed yet
 axe rotate-verifiers mainnet arc --apply --rotation-tx 0x...
+# start a rotation and relay it without waiting for a relayer
+axe rotate-verifiers mainnet arc --apply --relay
 ```
 
-Running `--apply` again with neither flag asks the prover for a new signing
-session over the same pending set. EVM chains only.
+The gateway refuses a second rotation inside its minimum rotation delay
+unless its operator sends it. EVM chains only.

@@ -514,11 +514,12 @@ async fn run_cli() -> Result<()> {
             network,
             chains,
             apply,
+            relay,
             session,
             rotation_tx,
         } => {
-            let resume = commands::rotate_verifiers::Resume::from_flags(session, rotation_tx);
-            commands::rotate_verifiers::run(network, &chains, apply, resume).await
+            let relay = commands::rotate_verifiers::Relay::from_flags(relay, session, rotation_tx);
+            commands::rotate_verifiers::run(network, &chains, apply, relay).await
         }
         cli::Commands::Asg {
             network,

@@ -7,7 +7,7 @@ use clap::Parser;
 use serde_json::json;
 
 use super::gateway::{SignersRotated, signers_rotated_index};
-use super::types::{Resume, SetChange, VerificationStatus, VerifierSetResponse};
+use super::types::{Relay, Resume, SetChange, VerificationStatus, VerifierSetResponse};
 use crate::cli::{Cli, Commands};
 
 const GATEWAY: Address = address!("0xD8346AEAaE536e2A98A7B2992CE32E58bd76EC3c");
@@ -83,36 +83,39 @@ fn rotation_event_is_found_by_its_position_in_the_transaction() {
 }
 
 #[test]
-fn cli_reports_by_default_and_resumes_from_one_flag() {
-    let parse = |extra: &[&str]| {
+fn cli_waits_for_the_relayer_unless_told_to_relay() {
+    let relay_of = |extra: &[&str]| {
         let mut args = vec!["axe", "rotate-verifiers", "mainnet", "arc", "robinhood"];
         args.extend(extra);
-        Cli::try_parse_from(args)
+        let Commands::RotateVerifiers {
+            chains,
+            apply,
+            relay,
+            session,
+            rotation_tx,
+            ..
+        } = Cli::try_parse_from(args)?.command
+        else {
+            panic!("wrong command")
+        };
+        assert_eq!(chains, ["arc", "robinhood"]);
+        Ok::<_, clap::Error>((apply, Relay::from_flags(relay, session, rotation_tx)))
     };
-    let Commands::RotateVerifiers {
-        chains,
-        apply,
-        session,
-        rotation_tx,
-        ..
-    } = parse(&[]).unwrap().command
-    else {
-        panic!("wrong command")
-    };
-    assert_eq!(chains, ["arc", "robinhood"]);
-    assert!(!apply);
-    assert_eq!(Resume::from_flags(session, rotation_tx), Resume::Fresh);
-
-    let Commands::RotateVerifiers { session, .. } = parse(&["--session", "44782"]).unwrap().command
-    else {
-        panic!("wrong command")
-    };
+    assert_eq!(relay_of(&[]).unwrap(), (false, Relay::Network));
+    assert_eq!(relay_of(&["--apply"]).unwrap(), (true, Relay::Network));
     assert_eq!(
-        Resume::from_flags(session, None),
-        Resume::Session("44782".to_string())
+        relay_of(&["--relay"]).unwrap().1,
+        Relay::Manual(Resume::Fresh)
     );
-
-    let tx = format!("{:#x}", B256::repeat_byte(1));
-    assert!(parse(&["--session", "1", "--rotation-tx", &tx]).is_err());
+    assert_eq!(
+        relay_of(&["--session", "44782"]).unwrap().1,
+        Relay::Manual(Resume::Session("44782".to_string()))
+    );
+    let tx = B256::repeat_byte(1);
+    assert_eq!(
+        relay_of(&["--rotation-tx", &format!("{tx:#x}")]).unwrap().1,
+        Relay::Manual(Resume::RotationTx(tx))
+    );
+    assert!(relay_of(&["--session", "1", "--rotation-tx", &format!("{tx:#x}")]).is_err());
     assert!(Cli::try_parse_from(["axe", "rotate-verifiers", "mainnet"]).is_err());
 }

@@ -1,10 +1,11 @@
 //! `axe rotate-verifiers`: bring an amplifier EVM chain's signer set in line
 //! with the active verifiers. Without `--apply` it only reports. With it, the
-//! prover admin starts the rotation, the signed proof is relayed to the
-//! gateway, verifiers vote on that transaction and the prover confirms.
+//! prover admin starts the rotation and the command waits for the network's
+//! relayer to rotate the gateway and confirm it on the prover.
 //!
-//! Every step reads its state from chain, so an interrupted run resumes with
-//! `--session` (proof signed, gateway not rotated) or `--rotation-tx`
+//! Where no relayer does that, `--relay` sends the gateway transaction, the
+//! verifier poll and the confirmation from here. An interrupted relay resumes
+//! with `--session` (proof signed, gateway not rotated) or `--rotation-tx`
 //! (gateway rotated, not confirmed).
 
 mod gateway;
@@ -19,20 +20,20 @@ use std::str::FromStr;
 use alloy::primitives::Address;
 use eyre::{Result, WrapErr};
 
-pub use types::Resume;
-use types::{Hub, HubSigner, SetChange, Target, VerificationStatus, VerifierSet};
+pub use types::Relay;
+use types::{Hub, HubSigner, Resume, SetChange, Target, VerificationStatus, VerifierSet};
 
 use crate::config::{AxelarChainContract, AxelarGlobalContract, ChainContract, ChainsConfig};
 use crate::config_source;
 use crate::types::Network;
 use crate::ui;
 
-pub async fn run(network: Network, chains: &[String], apply: bool, resume: Resume) -> Result<()> {
+pub async fn run(network: Network, chains: &[String], apply: bool, relay: Relay) -> Result<()> {
     if apply {
         ui::require_interactive("axe rotate-verifiers --apply")?;
     }
     eyre::ensure!(
-        resume == Resume::Fresh || chains.len() == 1,
+        matches!(relay, Relay::Network | Relay::Manual(Resume::Fresh)) || chains.len() == 1,
         "--session and --rotation-tx resume one chain; pass a single chain"
     );
     let config_path = config_source::resolve(network, None).await?.into_path();
@@ -44,12 +45,12 @@ pub async fn run(network: Network, chains: &[String], apply: bool, resume: Resum
             "verifier rotation: {} on {network}",
             target.axelar_id
         ));
-        rotate(&hub, &target, apply, &resume).await?;
+        rotate(&hub, &target, apply, &relay).await?;
     }
     Ok(())
 }
 
-async fn rotate(hub: &Hub, target: &Target, apply: bool, resume: &Resume) -> Result<()> {
+async fn rotate(hub: &Hub, target: &Target, apply: bool, relay: &Relay) -> Result<()> {
     let current = prover::current_set(hub, target).await?;
     let pending = prover::pending_set(hub, target).await?;
     let expected = match &pending {
@@ -71,21 +72,10 @@ async fn rotate(hub: &Hub, target: &Target, apply: bool, resume: &Resume) -> Res
     }
 
     let signer = prover::load_signer()?;
-    let message_id = rotate_gateway(hub, &signer, target, resume).await?;
-    let next = prover::pending_set(hub, target)
-        .await?
-        .ok_or_else(|| eyre::eyre!("the prover holds no pending verifier set"))?;
-    if prover::verification_status(hub, target, &next).await?
-        != VerificationStatus::SucceededOnSourceChain
-    {
-        prover::verify_rotation(hub, &signer, target, &message_id, &next).await?;
-    }
-    prover::confirm_rotation(hub, &signer, target).await?;
-    let confirmed = prover::current_set(hub, target).await?;
-    eyre::ensure!(
-        confirmed == next,
-        "confirm_verifier_set landed but the prover's current set is not the rotated one"
-    );
+    let confirmed = match relay {
+        Relay::Network => rotate_through_relayer(hub, &signer, target, &current).await?,
+        Relay::Manual(resume) => rotate_by_hand(hub, &signer, target, resume).await?,
+    };
     ui::success(&format!(
         "{} now has {} signers, threshold {}",
         target.axelar_id,
@@ -93,6 +83,51 @@ async fn rotate(hub: &Hub, target: &Target, apply: bool, resume: &Resume) -> Res
         confirmed.threshold
     ));
     Ok(())
+}
+
+/// Start the rotation and let the network's relayer rotate the gateway and
+/// confirm it on the prover.
+async fn rotate_through_relayer(
+    hub: &Hub,
+    signer: &HubSigner,
+    target: &Target,
+    previous: &VerifierSet,
+) -> Result<VerifierSet> {
+    approve_start(signer, target).await?;
+    let session = prover::start_rotation(hub, signer, target).await?;
+    prover::wait_for_confirmation(hub, target, previous)
+        .await?
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "no relayer completed the rotation in 10 minutes; relay it with \
+                 --apply --session {session}"
+            )
+        })
+}
+
+/// Relay the rotation to the gateway, start the verifier poll and confirm.
+async fn rotate_by_hand(
+    hub: &Hub,
+    signer: &HubSigner,
+    target: &Target,
+    resume: &Resume,
+) -> Result<VerifierSet> {
+    let message_id = rotate_gateway(hub, signer, target, resume).await?;
+    let next = prover::pending_set(hub, target)
+        .await?
+        .ok_or_else(|| eyre::eyre!("the prover holds no pending verifier set"))?;
+    if prover::verification_status(hub, target, &next).await?
+        != VerificationStatus::SucceededOnSourceChain
+    {
+        prover::verify_rotation(hub, signer, target, &message_id, &next).await?;
+    }
+    prover::confirm_rotation(hub, signer, target).await?;
+    let confirmed = prover::current_set(hub, target).await?;
+    eyre::ensure!(
+        confirmed == next,
+        "confirm_verifier_set landed but the prover's current set is not the rotated one"
+    );
+    Ok(confirmed)
 }
 
 /// Rotate the gateway's signers, or find the rotation it already executed.

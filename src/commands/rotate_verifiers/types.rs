@@ -28,7 +28,26 @@ pub(super) struct HubSigner {
     pub address: String,
 }
 
-/// Where a rotation picks up.
+/// Who carries a started rotation to the gateway and back to the prover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Relay {
+    /// The network's relayer. The command only starts the rotation and waits.
+    Network,
+    /// This command, from the given point.
+    Manual(Resume),
+}
+
+impl Relay {
+    /// A resume flag implies a manual relay.
+    pub fn from_flags(relay: bool, session: Option<String>, rotation_tx: Option<B256>) -> Self {
+        match Resume::from_flags(session, rotation_tx) {
+            Resume::Fresh if !relay => Self::Network,
+            resume => Self::Manual(resume),
+        }
+    }
+}
+
+/// Where a manual relay picks up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Resume {
     /// Ask the prover for a new signing session.
@@ -40,7 +59,7 @@ pub enum Resume {
 }
 
 impl Resume {
-    pub fn from_flags(session: Option<String>, rotation_tx: Option<B256>) -> Self {
+    fn from_flags(session: Option<String>, rotation_tx: Option<B256>) -> Self {
         match (session, rotation_tx) {
             (_, Some(tx)) => Self::RotationTx(tx),
             (Some(session), None) => Self::Session(session),

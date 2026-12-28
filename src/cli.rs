@@ -130,15 +130,20 @@ pub enum Commands {
         /// Chains to rotate, one after the other: config key or axelar ID
         #[arg(required = true)]
         chains: Vec<String>,
-        /// Send the transactions, each after a y/N review. Without it the
-        /// command only reports what a rotation would change.
+        /// Start the rotation after a y/N review, then wait for the network's
+        /// relayer to complete it. Without it the command only reports what
+        /// a rotation would change.
         #[arg(long)]
         apply: bool,
-        /// Resume one chain from a multisig session whose proof is signed
+        /// Relay the rotation from here instead of waiting for the relayer:
+        /// gateway transaction, verifier poll and prover confirmation
+        #[arg(long)]
+        relay: bool,
+        /// Relay one chain from a multisig session whose proof is signed
         /// but was never relayed to the gateway
         #[arg(long, conflicts_with = "rotation_tx")]
         session: Option<String>,
-        /// Resume one chain whose gateway already rotated in this
+        /// Finish one chain whose gateway already rotated in this
         /// transaction: only verify and confirm
         #[arg(long)]
         rotation_tx: Option<alloy::primitives::B256>,
