@@ -142,7 +142,7 @@ pub enum Commands {
         /// Relay one chain from a multisig session whose proof is signed
         /// but was never relayed to the gateway
         #[arg(long, conflicts_with = "rotation_tx")]
-        session: Option<String>,
+        session: Option<crate::commands::rotate_verifiers::SessionId>,
         /// Finish one chain whose gateway already rotated in this
         /// transaction: only verify and confirm
         #[arg(long)]
