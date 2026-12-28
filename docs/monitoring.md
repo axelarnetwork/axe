@@ -63,10 +63,10 @@ With `--apply` it sends `update_verifier_set` to the MultisigProver, signed by
 the prover admin (`MULTISIG_PROVER_MNEMONIC`), chain by chain. The current
 signers sign the rotation, and the network's relayer rotates the gateway,
 starts the verifier poll and confirms the new set on the prover. The command
-waits up to 10 minutes for that and prints the confirmed set. The relayer
-starts the poll only once the gateway transaction is final, which on some
-chains takes longer than the wait (about 30 minutes on Robinhood testnet):
-the rotation still completes, and a rerun without `--apply` shows it.
+waits up to 35 minutes for that and prints the confirmed set. The relayer
+starts the poll only once the gateway transaction is final, which takes about
+30 minutes on Robinhood testnet. If the wait still runs out, the rotation may
+complete later: a rerun without `--apply` shows it.
 
 Before rotating, check that every added verifier votes and signs for the
 chain (`axe verifier-votes`): the new set signs every later proof, and a set

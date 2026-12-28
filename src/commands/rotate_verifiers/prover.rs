@@ -23,6 +23,10 @@ pub(super) const SIGNER_ENV: &str = "MULTISIG_PROVER_MNEMONIC";
 /// The amplifier service name on stagenet, testnet and mainnet.
 const SERVICE_NAME: &str = "amplifier";
 
+/// Polls of the relayer wait: 35 minutes, past the finality of the slowest
+/// chain seen so far (about 30 minutes on Robinhood).
+const RELAYER_WAIT_ATTEMPTS: usize = 420;
+
 pub(super) fn load_signer() -> Result<HubSigner> {
     let mnemonic = std::env::var(SIGNER_ENV)
         .ok()
@@ -93,14 +97,14 @@ pub(super) async fn start_rotation(
 }
 
 /// Wait for a relayer to finish the rotation: the pending set is gone and the
-/// current set changed. `None` when that did not happen in 10 minutes.
+/// current set changed. `None` when that did not happen in 35 minutes.
 pub(super) async fn wait_for_confirmation(
     hub: &Hub,
     target: &Target,
     previous: &VerifierSet,
 ) -> Result<Option<VerifierSet>> {
     let spinner = ui::wait_spinner("Waiting for the relayer to rotate the gateway and confirm...");
-    for _ in 0..AMPLIFIER_POLL_ATTEMPTS_10MIN {
+    for _ in 0..RELAYER_WAIT_ATTEMPTS {
         tokio::time::sleep(AMPLIFIER_POLL_INTERVAL).await;
         if pending_set(hub, target).await?.is_some() {
             continue;

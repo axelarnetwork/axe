@@ -99,7 +99,7 @@ async fn rotate_through_relayer(
         .await?
         .ok_or_else(|| {
             eyre::eyre!(
-                "the rotation is not confirmed after 10 minutes. The relayer may still be \
+                "the rotation is not confirmed after 35 minutes. The relayer may still be \
                  waiting for the gateway transaction to finalize: rerun without --apply to \
                  check. If the gateway never rotated, relay session {session} with \
                  --apply --session {session}. If it rotated but the prover stays pending, \
