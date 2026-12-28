@@ -56,8 +56,11 @@ axe rotate-verifiers mainnet arc robinhood --apply     # start it, after a y/N
 ```
 
 Brings an amplifier EVM chain's signer set in line with the verifiers the
-ServiceRegistry counts as active for it. Without `--apply` it prints the
-current set and the verifiers a rotation would add or remove.
+ServiceRegistry counts as active for it and that registered a key with the
+multisig. Without `--apply` it prints the current set and the verifiers a
+rotation would add, remove or re-key. The prover only rotates once the change
+exceeds its `verifier_set_diff_threshold` or the threshold moves, and says so
+when it refuses.
 
 With `--apply` it sends `update_verifier_set` to the MultisigProver, signed by
 the prover admin (`MULTISIG_PROVER_MNEMONIC`), chain by chain. The current
@@ -66,7 +69,9 @@ starts the verifier poll and confirms the new set on the prover. The command
 waits up to 35 minutes for that and prints the confirmed set. The relayer
 starts the poll only once the gateway transaction is final, which takes about
 30 minutes on Robinhood testnet. If the wait still runs out, the rotation may
-complete later: a rerun without `--apply` shows it.
+complete later: a rerun without `--apply` shows it. A failure or a declined
+prompt on one chain does not stop the chains after it; the command lists the
+chains that did not complete and exits non-zero.
 
 Before rotating, check that every added verifier votes and signs for the
 chain (`axe verifier-votes`): the new set signs every later proof, and a set
@@ -76,9 +81,10 @@ that cannot reach its threshold stalls the chain.
 
 Where no relayer completes the rotation, the command can do it, one chain at
 a time. It sends the signed proof to the chain's gateway (`EVM_PRIVATE_KEY`,
-after a y/N), sends `verify_verifier_set` to the VotingVerifier for that
-transaction's `SignersRotated` event, waits for the poll and sends
-`confirm_verifier_set` to the prover.
+after a y/N), waits for that transaction to finalize, sends
+`verify_verifier_set` to the VotingVerifier for its `SignersRotated` event,
+waits for the poll and sends `confirm_verifier_set` to the prover. `--session`
+only relays a session that signs the prover's pending set.
 
 ```bash
 # the wait timed out: relay the session it printed

@@ -10,8 +10,9 @@ use alloy::sol;
 use alloy::sol_types::SolEvent;
 use eyre::{Result, WrapErr};
 
-use super::types::Target;
+use super::types::{MessageId, Target};
 use crate::commands::decode;
+use crate::evm::finality::wait_for_finalized_receipt;
 use crate::evm::{broadcast_and_log, connect_evm, connect_evm_signed};
 use crate::ui;
 
@@ -19,18 +20,23 @@ sol! {
     event SignersRotated(uint256 indexed epoch, bytes32 indexed signersHash, bytes signers);
 }
 
+/// The environment variables a relayer key is read from, in order.
+const RELAYER_ENVS: [&str; 2] = ["EVM_PRIVATE_KEY", "PRIVATE_KEY"];
+
 fn relayer() -> Result<PrivateKeySigner> {
-    let key = std::env::var("EVM_PRIVATE_KEY")
-        .or_else(|_| std::env::var("PRIVATE_KEY"))
-        .map_err(|_| eyre::eyre!("set EVM_PRIVATE_KEY to a funded key on the edge chain"))?;
+    let (name, key) = RELAYER_ENVS
+        .iter()
+        .find_map(|name| Some((name, std::env::var(name).ok()?)))
+        .ok_or_else(|| eyre::eyre!("set EVM_PRIVATE_KEY to a funded key on the edge chain"))?;
     key.trim()
         .parse()
-        .map_err(|_| eyre::eyre!("EVM_PRIVATE_KEY is not a valid private key"))
+        .map_err(|_| eyre::eyre!("{name} is not a valid private key"))
 }
 
-/// Send the signed rotation to the gateway after a y/N review. Returns the
+/// Send the signed rotation to the gateway after a y/N review and wait for
+/// it to finalize: verifiers do not see the event before that. Returns the
 /// message id of its `SignersRotated` event.
-pub(super) async fn rotate_signers(target: &Target, execute_data_hex: &str) -> Result<String> {
+pub(super) async fn rotate_signers(target: &Target, execute_data_hex: &str) -> Result<MessageId> {
     let signer = relayer()?;
     let relayer = signer.address();
     let provider = connect_evm_signed(std::slice::from_ref(&target.rpc), signer)?;
@@ -48,28 +54,49 @@ pub(super) async fn rotate_signers(target: &Target, execute_data_hex: &str) -> R
     let pending = provider.send_transaction(tx).await?;
     let receipt = broadcast_and_log(pending, "rotateSigners tx").await?;
     eyre::ensure!(receipt.status(), "rotateSigners reverted");
-    message_id(&receipt, target.gateway)
+    finalized_message_id(&provider, &receipt, target.gateway).await
 }
 
-/// The message id of a rotation the gateway already executed.
-pub(super) async fn rotation_message_id(target: &Target, tx_hash: B256) -> Result<String> {
+/// The message id of a rotation the gateway already executed, once final.
+pub(super) async fn rotation_message_id(target: &Target, tx_hash: B256) -> Result<MessageId> {
     let provider = connect_evm(std::slice::from_ref(&target.rpc))?;
     let receipt = provider
         .get_transaction_receipt(tx_hash)
         .await?
         .ok_or_else(|| eyre::eyre!("no receipt for {tx_hash} on {}", target.axelar_id))?;
     eyre::ensure!(receipt.status(), "{tx_hash} reverted");
-    message_id(&receipt, target.gateway)
+    finalized_message_id(&provider, &receipt, target.gateway).await
 }
 
-fn message_id(receipt: &TransactionReceipt, gateway: Address) -> Result<String> {
-    let index = signers_rotated_index(receipt.inner.logs(), gateway).ok_or_else(|| {
+async fn finalized_message_id<P: Provider>(
+    provider: &P,
+    receipt: &TransactionReceipt,
+    gateway: Address,
+) -> Result<MessageId> {
+    let message_id = message_id(receipt, gateway)?;
+    wait_for_finalized_receipt(provider, receipt)
+        .await
+        .wrap_err_with(|| {
+            format!(
+                "the gateway rotated but the transaction is not final; finish with \
+                 --apply --rotation-tx {:#x}",
+                message_id.tx_hash
+            )
+        })?;
+    Ok(message_id)
+}
+
+fn message_id(receipt: &TransactionReceipt, gateway: Address) -> Result<MessageId> {
+    let log_index = signers_rotated_index(receipt.inner.logs(), gateway).ok_or_else(|| {
         eyre::eyre!(
             "{} has no SignersRotated event from the gateway {gateway}",
             receipt.transaction_hash
         )
     })?;
-    Ok(format!("{:#x}-{index}", receipt.transaction_hash))
+    Ok(MessageId {
+        tx_hash: receipt.transaction_hash,
+        log_index,
+    })
 }
 
 /// Verifiers look the event up by its position among the transaction's logs.
@@ -87,7 +114,11 @@ async fn approve(target: &Target, relayer: Address, input: &[u8]) -> Result<()> 
     ui::address("to (gateway)", &target.gateway.to_string());
     let calldata_hex = format!("0x{}", alloy::hex::encode(input));
     ui::kv("input", &calldata_hex);
-    let _ = decode::run(&calldata_hex);
+    if let Err(error) = decode::run(&calldata_hex) {
+        ui::warn(&format!(
+            "the input does not decode as a known call: {error}"
+        ));
+    }
     eyre::ensure!(
         ui::confirm("Send this transaction?").await,
         "declined; the gateway was not rotated"
