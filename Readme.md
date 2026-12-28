@@ -57,6 +57,7 @@ axe propose testnet avalanche --op pause --relay
 | `axe decode evm-activity` | Recent EVM contract events                             | [decode](docs/decode.md) |
 | `axe verifiers`           | List active verifiers for a chain                      | [monitoring](docs/monitoring.md) |
 | `axe verifier-votes`      | Recent votes cast by a single verifier                 | [monitoring](docs/monitoring.md) |
+| `axe rotate-verifiers`    | Rotate an amplifier EVM chain's signer set             | [monitoring](docs/monitoring.md#rotate-a-chains-signer-set-axe-rotate-verifiers) |
 | `axe its-ownership`       | ITS owner/operator table for a network                 | [monitoring](docs/monitoring.md) |
 | `axe propose`             | Submit & optionally relay an ASG governance proposal   | [governance](docs/governance.md) |
 | `axe deploy ...`          | Deploy Axelar contracts to a new chain                 | [deploying](docs/deploying.md) |

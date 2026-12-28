@@ -122,6 +122,33 @@ pub enum Commands {
         apply: bool,
     },
 
+    /// Rotate an amplifier EVM chain's signer set to the active verifiers:
+    /// prover update, gateway rotation, verifier poll, prover confirmation.
+    RotateVerifiers {
+        /// Axelar network (testnet, mainnet)
+        network: Network,
+        /// Chains to rotate, one after the other: config key or axelar ID
+        #[arg(required = true)]
+        chains: Vec<String>,
+        /// Start the rotation after a y/N review, then wait for the network's
+        /// relayer to complete it. Without it the command only reports what
+        /// a rotation would change.
+        #[arg(long)]
+        apply: bool,
+        /// Relay the rotation from here instead of waiting for the relayer:
+        /// gateway transaction, verifier poll and prover confirmation
+        #[arg(long)]
+        relay: bool,
+        /// Relay one chain from a multisig session whose proof is signed
+        /// but was never relayed to the gateway
+        #[arg(long, conflicts_with = "rotation_tx")]
+        session: Option<String>,
+        /// Finish one chain whose gateway already rotated in this
+        /// transaction: only verify and confirm
+        #[arg(long)]
+        rotation_tx: Option<alloy::primitives::B256>,
+    },
+
     /// Deploy service governance or hand gateway/ITS ownership to it
     Asg {
         /// Axelar network (testnet, mainnet)

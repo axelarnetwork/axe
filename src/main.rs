@@ -510,6 +510,17 @@ async fn run_cli() -> Result<()> {
             skip,
             apply,
         } => commands::its_trust::run(network, &chain, &skip, apply).await,
+        cli::Commands::RotateVerifiers {
+            network,
+            chains,
+            apply,
+            relay,
+            session,
+            rotation_tx,
+        } => {
+            let relay = commands::rotate_verifiers::Relay::from_flags(relay, session, rotation_tx);
+            commands::rotate_verifiers::run(network, &chains, apply, relay).await
+        }
         cli::Commands::Asg {
             network,
             chain,

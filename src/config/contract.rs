@@ -64,6 +64,7 @@ pub enum AxelarGlobalContract {
     AxelarnetGateway,
     InterchainTokenService,
     Router,
+    ServiceRegistry,
 }
 
 impl AxelarGlobalContract {
@@ -72,6 +73,7 @@ impl AxelarGlobalContract {
             Self::AxelarnetGateway => "AxelarnetGateway",
             Self::InterchainTokenService => "InterchainTokenService",
             Self::Router => "Router",
+            Self::ServiceRegistry => "ServiceRegistry",
         }
     }
 }

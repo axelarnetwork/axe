@@ -17,6 +17,7 @@ pub mod its_ownership;
 pub mod its_trust;
 pub mod load_test;
 pub mod propose;
+pub mod rotate_verifiers;
 pub mod status;
 pub mod test_express;
 pub mod test_gmp;
