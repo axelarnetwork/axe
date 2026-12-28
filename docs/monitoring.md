@@ -1,4 +1,4 @@
-# Monitoring (`axe verifiers`, `axe verifier-votes`, `axe its-ownership`)
+# Monitoring (`axe verifiers`, `axe verifier-votes`, `axe rotate-verifiers`, `axe its-ownership`)
 
 ### List active verifiers for a chain
 
@@ -47,3 +47,41 @@ governance contract addresses. The summary still counts governance deployments
 and owner matches. Address cells use terminal hyperlinks when the chain config
 has an explorer URL. Use `--json` for full uncompressed addresses, explorer
 URLs, owner type, query sources, and governance contract details.
+
+## Rotate a chain's signer set (`axe rotate-verifiers`)
+
+```bash
+axe rotate-verifiers testnet arc-8 robinhood           # report only
+axe rotate-verifiers mainnet arc robinhood --apply     # send, each tx after y/N
+```
+
+Brings an amplifier EVM chain's signer set in line with the verifiers the
+ServiceRegistry counts as active for it. Without `--apply` it prints the
+current set and the verifiers a rotation would add or remove. With `--apply`
+it runs the four steps, chain by chain:
+
+1. `update_verifier_set` on the MultisigProver, signed by the prover admin
+   (`MULTISIG_PROVER_MNEMONIC`). The current signers then sign the rotation.
+2. The signed proof is sent to the chain's gateway (`EVM_PRIVATE_KEY`).
+3. `verify_verifier_set` on the VotingVerifier for that transaction's
+   `SignersRotated` event, then a wait for the poll.
+4. `confirm_verifier_set` on the prover.
+
+Before rotating, check that every added verifier votes and signs for the
+chain (`axe verifier-votes`): the new set signs every later proof, and a set
+that cannot reach its threshold stalls the chain.
+
+The gateway refuses a second rotation inside its minimum rotation delay
+unless its operator sends it.
+
+An interrupted run resumes from chain state, one chain at a time:
+
+```bash
+# proof signed, gateway not rotated yet
+axe rotate-verifiers mainnet arc --apply --session 44782
+# gateway rotated, prover not confirmed yet
+axe rotate-verifiers mainnet arc --apply --rotation-tx 0x...
+```
+
+Running `--apply` again with neither flag asks the prover for a new signing
+session over the same pending set. EVM chains only.
